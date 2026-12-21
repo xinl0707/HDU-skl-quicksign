@@ -10,7 +10,10 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
-import java.util.concurrent.Executors
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import kotlin.math.min
 import kotlin.math.sqrt
 
@@ -61,7 +64,11 @@ class MiMoSpeechEngine(
     private var stopped = false
     private var recThread: Thread? = null
     private var sliceThread: Thread? = null
-    private val uploadPool = Executors.newFixedThreadPool(2)
+    private val active = ConcurrentHashMap.newKeySet<HttpURLConnection>()
+    // Keep only the freshest waiting slice during slow connections.
+    private val uploadPool = ThreadPoolExecutor(2, 2, 0, TimeUnit.MILLISECONDS,
+        ArrayBlockingQueue(1), ThreadPoolExecutor.DiscardOldestPolicy())
+    private var delivered = 0
 
     fun start(cb: Callback) {
         if (recThread?.isAlive == true) return
@@ -81,6 +88,8 @@ class MiMoSpeechEngine(
         try { recThread?.interrupt() } catch (e: Exception) {}
         try { sliceThread?.interrupt() } catch (e: Exception) {}
         uploadPool.shutdownNow()
+        mainHandler.removeCallbacksAndMessages(null)
+        active.forEach { connection -> runCatching { connection.disconnect() } }
     }
 
     // ------------------------------------------------------------------ 录音线程
@@ -97,17 +106,21 @@ class MiMoSpeechEngine(
                     AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
                     if (minBuf > 0) minBuf * 2 else 6400
                 )
-                if (rec!!.state != AudioRecord.STATE_INITIALIZED) {
+                if (rec.state != AudioRecord.STATE_INITIALIZED) {
                     cbSafe(cb) { it.onError("麦克风初始化失败") }
                     return@Thread
                 }
-                rec!!.startRecording()
+                rec.startRecording()
                 cbSafe(cb) { it.onState("持续监听中…") }
                 val shortBuf = ShortArray(320) // 20ms @16k
                 var ampTick = 0
                 while (!stopped) {
-                    val n = rec!!.read(shortBuf, 0, shortBuf.size)
-                    if (n <= 0) continue
+                    val n = rec.read(shortBuf, 0, shortBuf.size)
+                    if (n < 0) {
+                        cbSafe(cb) { it.onError("麦克风读取失败") }
+                        break
+                    }
+                    if (n == 0) continue
                     // 实时振幅：本块 RMS 归一化（0~1），每 2 块（约 40ms/25Hz）回传一次主线程
                     var sum = 0.0
                     for (i in 0 until n) {
@@ -130,8 +143,10 @@ class MiMoSpeechEngine(
                         }
                     }
                 }
+            } catch (e: SecurityException) {
+                if (!stopped) cbSafe(cb) { it.onError("麦克风权限已关闭，请在系统设置中开启") }
             } catch (e: Exception) {
-                if (!stopped) cbSafe(cb) { it.onError("录音异常：" + (e.message ?: "未知错误")) }
+                if (!stopped) cbSafe(cb) { it.onError("录音中断，请检查麦克风是否被占用") }
             } finally {
                 try { rec?.stop() } catch (e: Exception) {}
                 try { rec?.release() } catch (e: Exception) {}
@@ -181,36 +196,21 @@ class MiMoSpeechEngine(
         }
     }
 
-    /** PCM 能量检测（已不再用于跳过静音切片，保留备用） */
-    @Suppress("unused")
-    private fun hasVoice(data: ByteArray): Boolean {
-        var sum = 0.0
-        var count = 0
-        var i = 0
-        while (i + 1 < data.size) {
-            val lo = data[i].toInt() and 0xFF
-            val hi = data[i + 1].toInt()
-            val v = ((hi shl 8) or lo).toShort().toDouble()
-            sum += v * v
-            count++
-            i += 2
-        }
-        return count > 0 && sqrt(sum / count) > 500.0
-    }
-
-    // ------------------------------------------------------------------ 上传与识别
-
     private fun upload(pcm: ByteArray, cb: Callback, sliceNo: Int) {
         uploadPool.execute {
             if (stopped) return@execute
             try {
                 val wav = pcmToWav(pcm, SAMPLE_RATE)
                 val b64 = Base64.encodeToString(wav, Base64.NO_WRAP)
-                val text = recognize(b64, cb)
-                if (stopped) return@execute
-                cbSafe(cb) { it.onResult(text ?: "") }
+                val text = recognize(b64, cb) ?: return@execute
+                cbSafe(cb) {
+                    if (sliceNo > delivered) {
+                        delivered = sliceNo
+                        it.onResult(text)
+                    }
+                }
             } catch (e: Exception) {
-                if (!stopped) cbSafe(cb) { it.onError("识别失败：" + (e.message ?: "未知错误")) }
+                if (!stopped) cbSafe(cb) { it.onError("语音服务连接失败，下一段将自动重试") }
             }
         }
     }
@@ -235,32 +235,35 @@ class MiMoSpeechEngine(
             put("asr_options", JSONObject().apply { put("language", "zh") })
         }
 
-        val conn = URL("${baseUrl.trimEnd('/')}/chat/completions").openConnection() as HttpURLConnection
+        val endpoint = runCatching { URL("${baseUrl.trimEnd('/')}/chat/completions") }.getOrNull()
+        if (endpoint == null || endpoint.protocol != "https" || endpoint.host.isBlank() || endpoint.userInfo != null) {
+            cbSafe(cb) { it.onError("请检查语音服务 HTTPS 地址") }
+            return null
+        }
+        val conn = endpoint.openConnection() as HttpURLConnection
+        conn.instanceFollowRedirects = false
         conn.requestMethod = "POST"
         conn.connectTimeout = 8000
         conn.readTimeout = 20000
         conn.setRequestProperty("Authorization", "Bearer $apiKey")
         conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
         conn.doOutput = true
+        active.add(conn)
         try {
-            conn.outputStream.write(payload.toString().toByteArray(Charsets.UTF_8))
+            if (stopped) return null
+            conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
             val code = conn.responseCode
-            val body = if (code in 200..299) {
-                conn.inputStream.bufferedReader(Charsets.UTF_8).readText()
-            } else {
-                conn.errorStream?.bufferedReader(Charsets.UTF_8)?.readText() ?: ""
-            }
             if (code !in 200..299) {
-                val detail = body.take(200).replace('\n', ' ')
-                cbSafe(cb) {
-                    it.onError(
-                        "识别服务错误($code)" +
-                                (if (code == 401) "：API Key 无效" else if (code == 429) "：请求过于频繁" else "") +
-                                (if (detail.isNotBlank()) "：$detail" else "")
-                    )
+                val message = when (code) {
+                    401, 403 -> "API Key 无效或没有访问权限"
+                    400, 404 -> "请检查语音模型及接口地址"
+                    429 -> "请求频繁，下一段将自动重试"
+                    else -> "语音服务暂不可用（$code）"
                 }
+                cbSafe(cb) { it.onError(message) }
                 return null
             }
+            val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
             val json = try { JSONObject(body) } catch (e: Exception) { null }
             return json
                 ?.optJSONArray("choices")
@@ -269,6 +272,7 @@ class MiMoSpeechEngine(
                 ?.optString("content", "")
                 ?.takeIf { it.isNotBlank() }
         } finally {
+            active.remove(conn)
             conn.disconnect()
         }
     }

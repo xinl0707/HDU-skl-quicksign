@@ -1,6 +1,10 @@
 package dev.xinl0707.quicksign
 
 import androidx.activity.ComponentActivity
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.activity.addCallback
 import android.app.Activity
 import android.content.Intent
@@ -89,8 +93,13 @@ class SettingsActivity : ComponentActivity() {
             scheduleStatusText.text = "尚未导入课表"
             scheduleStatusText.setTextColor(LOG_ERR)
         } else {
-            val count = ics.split("BEGIN:VEVENT").size - 1
-            scheduleStatusText.text = "已导入 $count 门课程"
+            scheduleStatusText.text = "正在读取课表…"
+            lifecycleScope.launch {
+                val count = withContext(Dispatchers.Default) { ScheduleParser.parse(ics).size }
+                if (credStore.scheduleCacheIcs() == ics) {
+                    scheduleStatusText.text = if (count > 0) "已导入 $count 节课" else "课表中没有有效课程，请重新导入"
+                }
+            }
             scheduleStatusText.setTextColor(ACCENT)
         }
     }
@@ -109,21 +118,32 @@ class SettingsActivity : ComponentActivity() {
     /** 读取所选 ICS 文件内容并保存（固定保存，离线使用；主界面面板会解析显示当前课程） */
     private fun importIcs(uri: Uri) {
         icsPickRequested = false
-        try {
-            contentResolver.openInputStream(uri)?.use { input ->
-                val text = input.bufferedReader(Charsets.UTF_8).readText()
-                if (!text.contains("BEGIN:VEVENT")) {
-                    snack("文件内容不是有效的 ICS 课表")
-                    return
-                }
-                credStore.setScheduleCacheIcs(text)
-                refreshScheduleStatus()
-                val cnt = text.split("BEGIN:VEVENT").size - 1
-                DebugLog.info("设置", "导入课表成功（$cnt 门课程）")
-                snack("课表已导入（$cnt 门课程）")
-            } ?: snack("无法读取所选文件")
-        } catch (e: Exception) {
-            snack("导入失败：" + (e.message ?: "未知错误"))
+        lifecycleScope.launch {
+            val loaded = withContext(Dispatchers.IO) {
+                runCatching {
+                    contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { reader ->
+                        val text = StringBuilder()
+                        val buffer = CharArray(8192)
+                        while (true) {
+                            val n = reader.read(buffer)
+                            if (n < 0) break
+                            if (text.length + n > 2_000_000) return@use null
+                            text.append(buffer, 0, n)
+                        }
+                        val data = text.toString()
+                        data to ScheduleParser.parse(data).size
+                    }
+                }.getOrNull()
+            }
+            if (loaded == null || loaded.second == 0) {
+                snack("无法读取有效课程，请检查 ICS 文件大小和格式。原课表已保留。")
+                return@launch
+            }
+            credStore.setScheduleCacheIcs(loaded.first)
+            scheduleStatusText.text = "已导入 ${loaded.second} 节课"
+            scheduleStatusText.setTextColor(ACCENT)
+            DebugLog.info("设置", "已导入 ${loaded.second} 节课")
+            snack("课表已更新，共 ${loaded.second} 节课")
         }
     }
 
@@ -178,7 +198,7 @@ class SettingsActivity : ComponentActivity() {
     /** 震动反馈（紧实短促：系统预定义点击效果走系统触觉引擎；旧版 createOneShot + DEFAULT_AMPLITUDE 振幅偏弱发"松"） */
     private fun vibrate() {
         try {
-            val v = getSystemService(VIBRATOR_SERVICE) as? Vibrator ?: return
+            val v = getSystemService(Vibrator::class.java) ?: return
             if (!v.hasVibrator()) return
             if (Build.VERSION.SDK_INT >= 29) {
                 v.vibrate(VibrationEffect.createPredefined(VibrationEffect.EFFECT_CLICK))
@@ -455,13 +475,7 @@ class SettingsActivity : ComponentActivity() {
         firstRun = intent.getBooleanExtra("first_run", false)
         DebugLog.info("设置", "打开设置页（${if (firstRun) "首次引导模式" else "常规模式"}）")
         // 状态栏/导航栏配色跟随主题风格，内容避开系统栏（edge-to-edge 适配）
-        try {
-            window.statusBarColor = BG
-            window.navigationBarColor = BG
-            window.decorView.systemUiVisibility =
-                if (!isNight) window.decorView.systemUiVisibility or View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
-                else window.decorView.systemUiVisibility and View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR.inv()
-        } catch (e: Exception) {}
+        styleSystemBars(isNight)
 
         // 根容器：浮层（snack/警示卡/弹层）都挂在这层之上
         rootFrame = FrameLayout(this).apply { setBackgroundColor(BG); fitsSystemWindows = true }
@@ -965,15 +979,8 @@ class SettingsActivity : ComponentActivity() {
     }
 
     private fun launchTest(type: String) {
-        if (type == "splash") {
-            // 开屏动画：直接启动一个新的主界面实例（onCreate 会播放开屏），关闭设置页回到主界面
-            startActivity(Intent(this, MainActivity::class.java))
-            finish()
-            return
-        }
-        startActivity(Intent(this, MainActivity::class.java)
-            .putExtra("test_overlay", type)
-            .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP))
+        AnimationPreview.request(type)
+        finish()
     }
 
     // ---------------------------------------------------------------- 保存逻辑

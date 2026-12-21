@@ -1,6 +1,7 @@
 package dev.xinl0707.quicksign
 
-import android.app.Activity
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.launch
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
@@ -24,7 +25,6 @@ import java.util.Locale
  */
 class SignRecordDetailActivity : androidx.activity.ComponentActivity() {
 
-    private lateinit var recordStore: SignRecordStore
 
     private val isNight by lazy { systemNightMode() }
 
@@ -56,26 +56,23 @@ class SignRecordDetailActivity : androidx.activity.ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         reports.restore(savedInstanceState)
-        recordStore = SignRecordStore(this)
-        try {
-            window.statusBarColor = BG
-            window.navigationBarColor = BG
-            window.decorView.systemUiVisibility =
-                if (!isNight) window.decorView.systemUiVisibility or View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
-                else window.decorView.systemUiVisibility and View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR.inv()
-        } catch (e: Exception) {}
+        styleSystemBars(isNight)
         val id = intent.getLongExtra("record_id", 0)
-        val rec = recordStore.get(id)
-        if (rec == null) {
-            setContentView(TextView(this).apply {
-                text = "记录不存在或已清理"
-                textSize = 15f
-                setTextColor(SUB)
-                gravity = Gravity.CENTER
-            })
-            return
+        val state = TextView(this).apply {
+            text = "正在读取签到记录…"
+            gravity = Gravity.CENTER
+            setTextColor(SUB)
+            setBackgroundColor(BG)
         }
-        buildUi(rec)
+        setContentView(state)
+        lifecycleScope.launch {
+            try {
+                val record = RecordRepository(applicationContext).load(id)
+                if (record == null) state.text = "这条记录已删除或已清理" else buildUi(record)
+            } catch (e: android.database.SQLException) {
+                state.text = "暂时无法读取记录，请返回后重试"
+            }
+        }
     }
 
     private fun buildUi(rec: SignRecord) {

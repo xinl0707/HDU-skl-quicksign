@@ -1,6 +1,7 @@
 package dev.xinl0707.quicksign
 
 import android.content.Context
+import androidx.activity.ComponentActivity
 import android.content.res.Configuration
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.PaddingValues
@@ -55,4 +56,18 @@ internal fun SettingsActivity.switchRow(
             )
         }
     }
+}
+
+internal fun ComponentActivity.styleSystemBars(dark: Boolean) {
+    androidx.core.view.WindowCompat.getInsetsController(window, window.decorView).apply {
+        isAppearanceLightStatusBars = !dark
+        isAppearanceLightNavigationBars = !dark
+    }
+}
+
+/** Internal, single-use preview. Launcher intents cannot fabricate a success screen. */
+internal object AnimationPreview {
+    private var next: String? = null
+    fun request(name: String) { next = name }
+    fun take(): String? = next.also { next = null }
 }

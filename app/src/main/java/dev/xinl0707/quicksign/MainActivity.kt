@@ -6,7 +6,12 @@ import android.animation.PropertyValuesHolder
 import android.animation.ValueAnimator
 import android.Manifest
 import android.annotation.SuppressLint
-import android.app.Activity
+import androidx.activity.ComponentActivity
+import androidx.activity.addCallback
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import android.app.Dialog
 import android.content.Context
 import android.content.Intent
@@ -56,10 +61,9 @@ import org.json.JSONTokener
  *  - 语音识别 4 位签到码自动输入：MIMO 云端 ASR 转写 + 本地四步算法提取（不调用大模型）
  *  - 手动键盘全屏弹层兜底（打开时先收起网页自带键盘，不叠加遮挡）
  */
-class MainActivity : Activity() {
+class MainActivity : ComponentActivity() {
 
     companion object {
-        private const val REQ_PERMS = 1001
         private const val POLL_INTERVAL = 700L
         // 免责声明正文见 Disclaimer.TEXT_TEMPLATE（设置页与首次引导共用；占位符 __VER__ 由各调用方替换）
     }
@@ -89,7 +93,7 @@ class MainActivity : Activity() {
     private lateinit var webView: WebView
     private var webViewStarted = false   // WebView 是否已开始加载（首次引导流程完成保存后才加载）
     private lateinit var credStore: CredentialStore
-    private lateinit var recordStore: SignRecordStore
+    private val records by lazy { RecordRepository(applicationContext) }
     private lateinit var statusText: TextView
     private lateinit var retryLogin: View
     private var loginNotice: String? = null
@@ -116,7 +120,7 @@ class MainActivity : Activity() {
     private var locDisplayText: TextView? = null   // 经纬度显示（时间下方，N/S/E/W + 度数）
     private var statusWrap: LinearLayout? = null   // 底部状态栏容器（设置可隐藏）
     private var scheduleCourses: List<ScheduleParser.Course> = emptyList()
-    private var scheduleFetchedAt = 0L
+    private var loadedSchedule: String? = null
     private var lastScheduleTickAt = 0L
 
     // 大数字提示浮层（输码成功弹窗，非 toast）
@@ -125,20 +129,16 @@ class MainActivity : Activity() {
     private lateinit var bigCodeText: TextView
     private var bigOverlayShown = false
 
-    // 签到完成覆盖页（输码后 URL 跳 #/sign/in/detail = 签到成功，自动弹出展示考勤统计）
+    // 仅在学校详情页明确确认后展示成功结果。
     private var resultOverlay: FrameLayout? = null
     private var resultCourseText: TextView? = null
     private var resultHoursText: TextView? = null
     private var resultRatioText: TextView? = null
     private var resultStatsText: TextView? = null
-    private var resultStatsCard: LinearLayout? = null   // 考勤统计卡引用（数据就绪后做淡入过渡）
     private var resultLoadingBar: ProgressBar? = null    // 考勤加载指示（加载中转圈）
     private var signResultShown = false     // 覆盖页显示中
-    private var lastSubmitAt = 0L           // 最近一次提交签到码时间（结果判定窗口）
-    private var resultWatchActive = false   // 输码后结果监听进行中
-    private var resultWatchStartAt = 0L     // 结果监听启动时间（5 秒超时判定签到码无效）
+    private var submission: SignAttempt? = null
     private var resultWaiting = false       // 输码后结果判定中：键盘位显示大大大转圈过渡，键盘/横线隐藏
-    private var successHandling = false     // 成功处理进行中（防 resultWatch 与 handleState 双路径重入）
     // 版本更新检测：开屏静默检查 GitHub Releases，有更新在设置按钮旁显示红色"更新"徽标
     private var updateBadge: TextView? = null    // 设置旁的更新提示徽标
     private var updateInfo: UpdateInfo? = null   // 检测到的新版本信息
@@ -156,7 +156,6 @@ class MainActivity : Activity() {
     // 签到码无效弹窗：3 秒未跳 detail 弹出（非 toast），后台继续检测 3 秒缓冲，缓冲内成功则切签到成功
     private var invalidOverlay: FrameLayout? = null
     private var invalidShown = false
-    private var invalidShownAt = 0L
     // 内嵌启动层：品牌色开屏，期间后台并行加载网页/探测登录（不纯等待）
     private lateinit var splashLayer: FrameLayout
     private var splashDismissed = false
@@ -177,7 +176,6 @@ class MainActivity : Activity() {
     private val handler = Handler(Looper.getMainLooper())
     private var pollRunning = false
     private var filling = false
-    private var fillGen = 0
     private var signReady = false
     private var prevSigned = false
     private var signPageFirstSeenAt = 0L
@@ -197,12 +195,9 @@ class MainActivity : Activity() {
     private var listening = false
     private var listenPaused = false               // 用户点声波条手动暂停监听；离开主界面再回来自动清除并恢复
     private var isPaused = false                  // 主界面是否在后台（设置页/课表/多任务等）：后台绝不启动麦克风监听
-    private var mimoRestartCount = 0 // 自动监听下瞬时错误自动重启次数
     private var mimoSliceCount = 0  // MIMO 切片序号（识别日志细化）
     private var mimoEpoch = 0L      // 监听代际：每次启动监听 +1，旧代际的回调一律丢弃（防残留识别）
     private var lastAutoListenHintAt = 0L // 自动监听提示去重
-    // ASR 转写累积池（最近 10 片 ≈ 30 秒），用于签到记录留底
-    private val heardPool = ArrayDeque<String>()
 
     // 声波条（底部双卡下方）：录音状态隐式指示——监听中 7 条波形起伏动画；暂停/未监听静止矮条。
     // 点击临时暂停 / 再点继续；离开界面再回来自动恢复监听
@@ -225,9 +220,6 @@ class MainActivity : Activity() {
 
     private var manualCode = ""
     private var pendingPanelCode = "" // 网页未就绪时输满的码，就绪后自动补输
-    private var lastFilledCode = ""
-    private var lastSource = SignRecord.METHOD_MANUAL // 最近一次提交来源（voice=语音提取 / manual=手动键盘），随记录落库
-    private var clearedOnceForPage = false // 每次页面加载后只清一次网页密码框残留（页面加载后才允许执行 JS）
 
     private var lastToastKey = ""
     private var lastToastAt = 0L
@@ -236,52 +228,19 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // 崩溃自上报：任意未捕获异常写入本地，下次启动直接显示，便于定位（无需连电脑）
-        Thread.setDefaultUncaughtExceptionHandler { _, t ->
-            try {
-                getSharedPreferences("crash", MODE_PRIVATE).edit()
-                    .putString("last_crash", "$t\n${t.stackTraceToString()}")
-                    .commit()
-                java.io.File(filesDir, "startup.log").appendText("UNCAUGHT: $t\n${t.stackTraceToString()}\n")
-            } catch (e: Exception) {}
+        onBackPressedDispatcher.addCallback(this) {
+            when {
+                signResultShown -> dismissSignResultOverlay()
+                invalidOverlay?.visibility == View.VISIBLE -> dismissInvalidOverlay()
+                !signPanelShown && ::webView.isInitialized && webView.canGoBack() &&
+                    !LoginSession.isAuth(webView.url) -> webView.goBack()
+                !signPanelShown && ::webView.isInitialized -> showSignPanel()
+                else -> finish()
+            }
         }
-        // 上次崩溃过 → 直接显示崩溃内容，不执行正常启动（用户反馈后我来修）
-        val lastCrash = getSharedPreferences("crash", MODE_PRIVATE).getString("last_crash", null)
-        if (lastCrash != null) {
-            trace("showing last crash")
-            val crashText = TextView(this).apply {
-                text = "上次启动崩溃，请把下面内容发给开发者：\n\n$lastCrash"
-                setTextColor(0xFF111111.toInt())
-                setTextSize(11f)
-                setPadding(24, 24, 24, 24)
-                setTextIsSelectable(true)
-            }
-            val retryBtn = Button(this).apply {
-                text = "清除记录并重试"
-                setOnClickListener {
-                    getSharedPreferences("crash", MODE_PRIVATE).edit().clear().commit()
-                    finish()
-                    startActivity(Intent(this@MainActivity, MainActivity::class.java))
-                }
-            }
-            val crashView = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(16, 16, 16, 16)
-                addView(crashText, LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
-                ))
-                addView(retryBtn, LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-                ))
-            }
-            setContentView(crashView)
-            return
-        }
-        trace("onCreate start")
         try {
             DebugLog.markSessionStart()   // 登记本次打开时刻：导出日志可筛「几月几日几点几分打开后的全部日志」
             credStore = CredentialStore(this)
-            recordStore = SignRecordStore(this)
             lastAppliedStyle = themeStyle()
             // 首帧窗口背景直接跟随主题品牌色（styles.xml 静态色做不到），
             // 在 setContentView 前设置，消除开屏第一帧与 splash 的品牌色差
@@ -290,70 +249,55 @@ class MainActivity : Activity() {
                 window.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(palette.bg))
             } catch (e: Exception) {}
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-            trace("before buildUi")
             buildUi()
-            trace("after buildUi")
             // 首次启动：免责声明 + 权限引导（只弹一次；已同意过直接跳过）
             if (!credStore.disclaimerAccepted()) {
                 showGuideOverlay()
             }
             setupWebView()
-            trace("after setupWebView")
-            // 首次引导（未同意免责声明）时不立即请求权限：系统权限弹窗等阅读完免责声明后由引导页激活
-            if (credStore.disclaimerAccepted()) {
-                requestNeededPermissions()
-            }
             // 打开 App 默认显示原生签到面板（网页隐藏后台加载/登录），可立即输入
             showSignPanel()
-            trace("after showSignPanel")
             // 首次引导（未同意免责声明）：暂不加载 WebView——等引导进设置页、用户保存后由 onResume 加载，
             // 避免后台加载与免责声明/权限流程互相干扰造成登录时机错乱
-            if (!credStore.disclaimerAccepted()) {
-                trace("loadUrl deferred: waiting for first-run guide + settings save")
-            } else {
+            if (credStore.disclaimerAccepted()) {
                 webViewStarted = true
                 openAccount()
             }
-            trace("after loadUrl")
             if (!credStore.hasCredentials()) {
                 statusText.text = "请在右上角「设置」中保存学号密码，将自动登录"
             }
             // 开屏静默检查更新：不阻塞主流程，有更新在设置旁显示红色"更新"徽标，失败显示"检查失败"
             val ver = try { packageManager.getPackageInfo(packageName, 0).versionName ?: "?" } catch (e: Exception) { "?" }
             opLog("系统", "App 启动完成，界面就绪（版本 $ver）")
-            checkUpdateSilent()
-        } catch (t: Throwable) {
-            // 崩溃兜底：写入文件并直接显示崩溃信息，便于用户反馈定位
-            trace("CRASH: $t")
-            trace(t.stackTraceToString())
-            try {
-                setContentView(TextView(this).apply {
-                    text = "启动崩溃（请把此内容发给开发者）：\n\n$t\n\n${t.stackTraceToString()}"
-                    setTextColor(0xFF111111.toInt())
-                    setTextSize(11f)
-                    setPadding(24, 24, 24, 24)
-                    setTextIsSelectable(true)
+            ready = true
+        } catch (e: Exception) {
+            DebugLog.error("系统", "启动未完成（${e.javaClass.simpleName}）")
+            handler.removeCallbacksAndMessages(null)
+            setContentView(LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                setPadding(dp(24), dp(24), dp(24), dp(24))
+                addView(TextView(context).apply {
+                    text = "启动未完成，请检查 Android 系统 WebView 是否可用。"
+                    textSize = 16f
                 })
-            } catch (e: Exception) {}
+                addView(Button(context).apply {
+                    text = "重新启动"
+                    setOnClickListener { recreate() }
+                })
+            })
         }
     }
 
-    /** 启动埋点：逐步写文件，崩溃后可从文件最后一行定位崩在哪一步 */
+    private var ready = false
     private var splashShownAt = 0L
-    private var traceStart = 0L
-    private fun trace(t: String) {
-        try {
-            if (traceStart == 0L) traceStart = System.currentTimeMillis()
-            val el = System.currentTimeMillis() - traceStart
-            val f = java.io.File(filesDir, "startup.log")
-            java.io.FileOutputStream(f, true).use { it.write("[$el ms] $t\n".toByteArray()) }
-        } catch (e: Exception) {}
-    }
 
     override fun onResume() {
         super.onResume()
+        if (!ready) return
         isPaused = false
         if (::login.isInitialized) login.resume()
+
         // 界面风格在设置页被切换时，重建界面让新主题生效（WebView 会自动重跑登录流程）
         val nowStyle = themeStyle()
         opLog("界面", "回到主界面（当前主题=$nowStyle，上次应用=$lastAppliedStyle）")
@@ -381,12 +325,10 @@ class MainActivity : Activity() {
         }
         // 从设置页返回：重新读取课表缓存（设置页导入新课表后立即生效，无需重启 App）
         refreshScheduleFromStore()
-        // 调试：设置页「弹窗测试」入口触发的各类结果浮层演示（消费后即移除，避免每次 onResume 重放）
-        val test = intent.getStringExtra("test_overlay")
-        if (test != null) {
-            intent.removeExtra("test_overlay")
-            runTestOverlay(test)
-        }
+        if (webViewStarted) checkUpdateSilent()
+        val preview = AnimationPreview.take()
+        if (preview == "splash") recreate()
+        else if (preview != null && submission == null) runTestOverlay(preview)
     }
 
     /** 调试：弹窗测试入口（设置页「弹窗测试」触发）——演示各类结果浮层，方便核对样式与层级 */
@@ -399,12 +341,10 @@ class MainActivity : Activity() {
                 resultHoursText?.text = "旷课学时 0 / 课程总学时 48"
                 resultRatioText?.text = "0.00%"
                 resultStatsText?.text = "正常 2    请假 0    迟到 0    旷课 0"
-                lastSubmitAt = System.currentTimeMillis()
                 showSignResultOverlay()
             }
             "invalid" -> {
                 // 签到码无效弹窗（快速震动两下 + 或网络超时小字 + 重新输入按钮）
-                lastSubmitAt = System.currentTimeMillis()
                 showInvalidOverlay()
             }
             "waiting" -> {
@@ -424,42 +364,36 @@ class MainActivity : Activity() {
     /** 重新从本地课表缓存解析并刷新显示（设置页导入/清除后返回主界面调用） */
     private fun refreshScheduleFromStore() {
         val cached = credStore.scheduleCacheIcs()
-        if (cached.isNullOrBlank()) {
-            scheduleCourses = emptyList()
-        } else {
-            scheduleCourses = parseIcs(cached)
+        if (loadedSchedule == cached) return updateCourseDisplay()
+        loadedSchedule = cached
+        scheduleCourses = emptyList()
+        lifecycleScope.launch {
+            val parsed = withContext(Dispatchers.Default) { cached?.let(ScheduleParser::parse).orEmpty() }
+            if (loadedSchedule == cached) {
+                scheduleCourses = parsed
+                updateCourseDisplay()
+            }
         }
-        updateCourseDisplay()
     }
 
     override fun onPause() {
         super.onPause()
         isPaused = true
         if (::login.isInitialized) login.pause()
+        runCatching { getSystemService(LocationManager::class.java)?.removeUpdates(locationListener) }
+        lastLocReqAt = 0
         // 离开主界面（设置页/课表/考勤/后台）：立即停止全部监听，任何非键盘界面都不监听
         stopListeningQuiet()
         opLog("监听", "主界面切到后台/其他界面，已停止全部麦克风监听")
     }
 
-    override fun onBackPressed() {
-        if (webView.canGoBack()) {
-            webView.goBack()
-            return
-        }
-        super.onBackPressed()
-    }
-
-    /** singleTask：设置页「弹窗测试」等入口复用本实例时接收新 Intent */
-    override fun onNewIntent(intent: Intent) {
-        super.onNewIntent(intent)
-        setIntent(intent)
-    }
-
     override fun onDestroy() {
         opLog("系统", "主界面销毁，释放 WebView 与全部回调")
         pollRunning = false
+        finishSubmission(SignRecord.STATUS_INVALID)
         if (::login.isInitialized) login.navigating(null)
         stopListeningQuiet()
+        splashAnimSet?.cancel()
         // 清理全部延迟回调（splash 淡出、轮询链、路由修正延迟等），防泄漏与销毁后回调崩溃
         handler.removeCallbacksAndMessages(null)
         try {
@@ -510,7 +444,6 @@ class MainActivity : Activity() {
     }
 
     private fun buildUi() {
-        trace("buildUi start")
         // 最外层用 FrameLayout：主内容 + 大数字浮层（浮层在后，天然覆盖全屏）
         val rootFrame = FrameLayout(this)
         val root = LinearLayout(this).apply {
@@ -522,7 +455,7 @@ class MainActivity : Activity() {
         // 启动层立即上屏（首帧即品牌色开屏），主 UI 继续在后台构建、WebView 随后加载
         buildSplashLayer()
         // 状态栏/导航栏配色跟随当前主题风格（edge-to-edge 下内容已避开系统栏）
-        applySystemBars()
+        styleSystemBars(isNight)
 
         // 顶部栏：标题 + 返回面板（网页显示时可见）+ 设置入口（右上角圆形按钮）
         backPanelBtn = button("返回", LIGHT, ACCENT)
@@ -576,7 +509,6 @@ class MainActivity : Activity() {
         // 标题栏下 1dp 主题色分隔线（页面结构更明确）
         root.addView(View(this).apply { background = roundedBg(HAIRLINE, 1) },
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 1))
-        trace("buildUi titleBar ok")
 
         // 原生签到面板：默认显示（网页隐藏后台加载），内置数字键盘直接输码；
         // 输满 4 位自动注入并切回网页显示结果；需要看网页时点「查看网页」
@@ -803,7 +735,6 @@ class MainActivity : Activity() {
         root.addView(signPanelWrap, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
         ))
-        trace("buildUi signPanel ok")
 
         // WebView（默认隐藏，后台加载；登录/查看结果时显示）
         webView = WebView(this)
@@ -811,7 +742,6 @@ class MainActivity : Activity() {
         root.addView(webView, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
         ))
-        trace("buildUi webView ok")
 
         // 状态栏（圆角卡片）：签到页未就绪时加载动画显示在键盘位置，这里只显示状态文字
         statusText = TextView(this).apply {
@@ -846,7 +776,6 @@ class MainActivity : Activity() {
         }
         this.statusWrap = statusWrap
         root.addView(statusWrap)
-        trace("buildUi statusBar ok")
 
         // 识别信息栏：一行实时显示最新识别内容（MIMO/综合），点按展开全部记录；不遮挡网页。
         // 默认隐藏（设置里可开启"显示主页识别窗口"）
@@ -892,7 +821,6 @@ class MainActivity : Activity() {
             speechInfoScroll.visibility = if (speechLogExpanded) View.VISIBLE else View.GONE
             updateSpeechInfoRow()
         }
-        trace("buildUi infoBar ok")
 
         // 大数字提示浮层：输码成功（手动/语音）时全屏弹出大号数字，动画切网页（非 toast）
         bigOverlay = FrameLayout(this)
@@ -934,7 +862,6 @@ class MainActivity : Activity() {
         rootFrame.addView(bigOverlay, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
         ))
-        trace("buildUi bigOverlay ok")
 
         // 签到完成覆盖页：输码后 URL 跳 #/sign/in/detail（签到成功）自动弹出，
         // 全屏展示考勤统计（数据从网页正文解析），用户点"返回签到"关闭后回签到页继续签下一门
@@ -988,7 +915,6 @@ class MainActivity : Activity() {
             background = roundedBg(LIGHT, 20)
             setPadding(dp(16), dp(14), dp(16), dp(14))
         }
-        resultStatsCard = statsCard
         // 考勤数据加载指示：签到成功瞬间先弹「正在加载考勤数据…」+ 转圈，数据就绪后收起并平滑过渡
         resultLoadingBar = ProgressBar(this, null, android.R.attr.progressBarStyleSmall).apply {
             visibility = View.GONE
@@ -1106,7 +1032,14 @@ class MainActivity : Activity() {
         }
         invalidCard.addView(inspect, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(18) })
         val retryBtn = button("重新输入", ACCENT, 0xFFFFFFFF.toInt(), big = true, radius = 18)
-        retryBtn.setOnClickListener { dismissInvalidOverlay() }
+        retryBtn.setOnClickListener {
+            dismissInvalidOverlay()
+            if (LoginSession.isSite(webView.url) && webView.url?.contains("#/sign/in/detail") == true) {
+                prevSigned = false
+                statusText.text = "正在重新打开签到页…"
+                webView.loadUrl(SignInjector.HOME_URL)
+            }
+        }
         invalidCard.addView(retryBtn, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dp(8) })
@@ -1139,7 +1072,6 @@ class MainActivity : Activity() {
                 handler.postDelayed(this, 1000)
             }
         })
-        trace("buildUi done")
     }
 
     // ------------------------------------------------------------------ 首次启动引导（免责声明 + 权限 + 进设置）
@@ -1159,7 +1091,7 @@ class MainActivity : Activity() {
      *  仅用于：输入数字、设置项反馈 */
     private fun vibrate() {
         try {
-            val v = getSystemService(android.content.Context.VIBRATOR_SERVICE) as android.os.Vibrator
+            val v = getSystemService(android.os.Vibrator::class.java) ?: return
             if (v.hasVibrator()) {
                 if (android.os.Build.VERSION.SDK_INT >= 29) {
                     v.vibrate(android.os.VibrationEffect.createPredefined(android.os.VibrationEffect.EFFECT_CLICK))
@@ -1177,7 +1109,7 @@ class MainActivity : Activity() {
     /** 签到成功震动反馈（稍重一档的系统预定义效果，依旧干脆，不拖沓） */
     private fun vibrateHeavy() {
         try {
-            val v = getSystemService(android.content.Context.VIBRATOR_SERVICE) as android.os.Vibrator
+            val v = getSystemService(android.os.Vibrator::class.java) ?: return
             if (v.hasVibrator()) {
                 if (android.os.Build.VERSION.SDK_INT >= 29) {
                     v.vibrate(android.os.VibrationEffect.createPredefined(android.os.VibrationEffect.EFFECT_HEAVY_CLICK))
@@ -1194,7 +1126,7 @@ class MainActivity : Activity() {
     /** 快速震动两下（提示错误：签到码无效）——节奏收紧，双段短促 */
     private fun vibrateDouble() {
         try {
-            val v = getSystemService(android.content.Context.VIBRATOR_SERVICE) as android.os.Vibrator
+            val v = getSystemService(android.os.Vibrator::class.java) ?: return
             if (v.hasVibrator()) {
                 if (android.os.Build.VERSION.SDK_INT >= 26) {
                     v.vibrate(android.os.VibrationEffect.createWaveform(longArrayOf(0, 30, 25, 30), -1))
@@ -1302,7 +1234,7 @@ class MainActivity : Activity() {
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ))
         pCard.addView(TextView(this).apply {
-            text = "本 App 需要以下权限才能正常签到：\n\n· 麦克风：语音识别签到码自动输入\n· 定位：签到功能需要精准定位\n\n权限仅用于核心功能，不会用于其他用途。"
+            text = "可按需要授予以下权限：\n\n· 麦克风：语音识别签到码自动输入\n· 定位：签到功能需要精准定位\n\n权限仅用于核心功能，不会用于其他用途。"
             textSize = 14f
             setTextColor(TEXT)
             setLineSpacing(dp(2).toFloat(), 1.25f)
@@ -1319,7 +1251,10 @@ class MainActivity : Activity() {
                 need.add(Manifest.permission.ACCESS_FINE_LOCATION)
                 need.add(Manifest.permission.ACCESS_COARSE_LOCATION)
             }
-            if (need.isNotEmpty()) requestPermissions(need.toTypedArray(), REQ_PERMS)
+            if (need.isNotEmpty()) {
+                requestedLocation = true
+                permissionsLauncher.launch(need.toTypedArray())
+            } else updateGuidePermState()
         }
         pCard.addView(grantBtn, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
@@ -1368,12 +1303,15 @@ class MainActivity : Activity() {
         updateGuidePermState()
     }
 
-    /** 权限状态刷新：全授予后启用"下一步" */
+    /** 权限说明与实际授权状态保持一致 */
     private fun updateGuidePermState() {
         if (guideOverlay == null || guideOverlay?.visibility != View.VISIBLE) return
-        val ok = hasRecordPermission() && hasLocationPermission()
-        guideNextBtn?.isEnabled = ok
-        guidePermHint?.text = if (ok) "权限已全部授予，可进入设置" else "权限未授予，请点击上方按钮激活系统弹窗"
+        guideNextBtn?.isEnabled = true
+        guidePermHint?.text = when {
+            !hasLocationPermission() -> "可先进入设置。学校签到可能需要精确定位。"
+            !hasRecordPermission() -> "可以手动输入签到码，语音识别需要麦克风权限。"
+            else -> "权限已就绪，可以进入设置。"
+        }
     }
 
     // ------------------------------------------------------------------ 内嵌启动层（开屏）
@@ -1571,23 +1509,9 @@ class MainActivity : Activity() {
         // 回到键盘面板时，后台网页自动跳回签到页（否则停留在课表/考勤等页面，面板一直显示加载中）。
         // 若正在 SSO 登录页则打断登录流程，不动
         val cur = webView.url ?: ""
-        if (webViewStarted && LoginSession.isSite(cur) && !cur.contains("#/sign/in")) {
+        if (webViewStarted && LoginSession.isSite(cur) && !signResultShown && submission == null && Uri.parse(cur).fragment?.substringBefore('?') != "/sign/in") {
             webView.loadUrl(SignInjector.HOME_URL)
         }
-    }
-
-    /** 状态栏/导航栏配色跟随主题风格；浅色模式用深色状态栏图标 */
-    private fun applySystemBars() {
-        try {
-            window.statusBarColor = BG
-            window.navigationBarColor = BG
-            val flags = if (!isNight) {
-                window.decorView.systemUiVisibility or View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
-            } else {
-                window.decorView.systemUiVisibility and View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR.inv()
-            }
-            window.decorView.systemUiVisibility = flags
-        } catch (e: Exception) {}
     }
 
     /** 「查看网页」与「返回签到页」切换 */
@@ -1607,9 +1531,7 @@ class MainActivity : Activity() {
         launchConfetti()   // 彩带喷射
     }
 
-    /** 网页确认输入完成：收掉大数字浮层（彩带残留动画终止）。
-     *  不再主动切网页——输码后停留键盘面板，由后台结果监听判定：URL 跳 #/sign/in/detail = 成功（弹覆盖页），
-     *  10 秒未跳 = 签到码无效（提示重输）；网页只能通过"查看网页"按钮进入 */
+    /** 收起输入浮层，等待学校页面明确确认。 */
     private fun dismissBigCodeOverlay() {
         if (!bigOverlayShown) return
         bigOverlayShown = false
@@ -1686,6 +1608,8 @@ class MainActivity : Activity() {
     /** 切到网页（面板整体隐藏，网页全屏）；顶部显示「返回签到」按钮 */
     private fun showWebOnly() {
         signPanelShown = false
+        runCatching { getSystemService(LocationManager::class.java)?.removeUpdates(locationListener) }
+        lastLocReqAt = 0
         // 切到网页视图 = 签到码已提交/用户在看网页 → 后台不再需要监听，立即停止全部监听（省电、防误报）
         stopListeningQuiet()
         webView.visibility = View.VISIBLE
@@ -1740,11 +1664,10 @@ class MainActivity : Activity() {
             val code = manualCode
             manualCode = ""
             updatePanelDisplay()
-            lastFilledCode = code
             addSpeechInfo("输入", "输满 $code，准备提交")
             if (signReady) {
                 // 网页就绪：整体注入（jsFillCode 盲输，可靠），成功后自动切网页显示结果
-                submitCode(code, force = true)
+                submitCode(code)
             } else {
                 // 网页未就绪：缓存，就绪后自动补输
                 pendingPanelCode = code
@@ -1756,13 +1679,12 @@ class MainActivity : Activity() {
 
     /** 网页就绪后，把面板上提前输满的码补注入（网页加载慢的容错） */
     private fun flushPendingPanelInput() {
-        if (!signPanelShown || !signReady || filling) return
+        if (!signPanelShown || !signReady || submission != null) return
         if (pendingPanelCode.isEmpty()) return
         val code = pendingPanelCode
         pendingPanelCode = ""
         addSpeechInfo("输入", "网页就绪，补输 $code")
-        lastFilledCode = code
-        submitCode(code, force = true)
+        submitCode(code)
     }
 
     // ------------------------------------------------------------------ WebView
@@ -1775,6 +1697,9 @@ class MainActivity : Activity() {
             webView.loadUrl(SignInjector.HOME_URL)
             return
         }
+        finishSubmission(SignRecord.STATUS_INVALID)
+        dismissBigCodeOverlay()
+        hideResultWaiting()
         resettingSession = true
         signReady = false
         pendingPanelCode = ""
@@ -1836,19 +1761,32 @@ class MainActivity : Activity() {
                 } else if (signPanelShown) gotoSignPageIfNeeded()
             }
         )
-        s.databaseEnabled = true
+        s.allowFileAccess = false
+        s.allowContentAccess = false
         s.setGeolocationEnabled(true)
         s.javaScriptCanOpenWindowsAutomatically = true
         s.cacheMode = WebSettings.LOAD_DEFAULT
 
         webView.webChromeClient = object : WebChromeClient() {
+            override fun onGeolocationPermissionsHidePrompt() {
+                pendingGeoCallback = null
+                pendingGeoOrigin = null
+            }
+
+
             override fun onGeolocationPermissionsShowPrompt(
                 origin: String,
                 callback: GeolocationPermissions.Callback
             ) {
-                if (hasLocationPermission()) {
+                if (!LoginSession.isSite(origin) || !LoginSession.isSite(webView.url) || isPaused) {
+                    callback.invoke(origin, false, false)
+                } else if (hasLocationPermission()) {
                     callback.invoke(origin, true, false)
                 } else {
+                    if (requestedLocation) {
+                        callback.invoke(origin, false, false)
+                        return
+                    }
                     pendingGeoOrigin = origin
                     pendingGeoCallback = callback
                     requestNeededPermissions()
@@ -1870,13 +1808,13 @@ class MainActivity : Activity() {
                 retryLogin.visibility = View.GONE
                 loginNotice = null
                 val auth = LoginSession.isAuth(url)
+                stopListeningQuiet()
                 if (auth) {
                     loginFlowPending = true
-                    stopListeningQuiet()
-                    if (filling || resultWatchActive) {
-                        fillGen++
-                        resultWatchActive = false
-                        lastSubmitAt = 0
+                    if (submission != null) {
+                        finishSubmission(SignRecord.STATUS_INVALID)
+                        invalidShown = false
+                        invalidOverlay?.visibility = View.GONE
                         dismissBigCodeOverlay()
                         hideResultWaiting()
                         DebugLog.warn("登录", "签到期间需要重新认证，请在登录后核对结果")
@@ -1892,7 +1830,6 @@ class MainActivity : Activity() {
                 locLoadingBar?.visibility = View.GONE
                 filling = false
                 signPageFirstSeenAt = 0L
-                clearedOnceForPage = false
                 login.navigating(url)
                 val page = pageGeneration
                 handler.postDelayed({
@@ -1968,35 +1905,14 @@ class MainActivity : Activity() {
     // ------------------------------------------------------------------ 课表：面板动态显示当前课程
 
     /** 课表：优先用本地已下载的课表；没有才拉取一次并固定保存（之后离线使用，不再刷新） */
-    private fun ensureSchedule() {
-        // 已在内存 → 直接显示
-        if (scheduleCourses.isNotEmpty()) {
-            updateCourseDisplay()
-            return
-        }
-        // 本地已导入的 ICS（设置页选择文件导入，固定保存，离线使用）→ 解析显示
-        val cached = credStore.scheduleCacheIcs()
-        if (!cached.isNullOrBlank()) {
-            scheduleCourses = parseIcs(cached)
-            scheduleFetchedAt = System.currentTimeMillis()
-            updateCourseDisplay()
-            return
-        }
-        // 未导入 → 显示引导（设置页导入 ICS 文件）
-        updateCourseDisplay()
-    }
-
-    private fun parseIcs(text: String): List<ScheduleParser.Course> = ScheduleParser.parse(text)
-
     /** 当前课程匹配：正在上课，或下课后 5 分钟内仍显示（老师下课点名场景，宽限 5 分钟）；
      *  无课时若今天接下来还有课，显示下一节课提醒 */
     private fun updateCourseDisplay() {
         val now = System.currentTimeMillis()
-        val cur = scheduleCourses.firstOrNull { now >= it.start && now <= it.end + 5 * 60 * 1000L }
+        val cur = ScheduleParser.current(scheduleCourses, now)
         if (cur != null) {
-            val fmt = java.text.SimpleDateFormat("HH:mm", java.util.Locale.CHINA)
-            val time = "${fmt.format(java.util.Date(cur.start))}-${fmt.format(java.util.Date(cur.end))}"
-            courseText.text = "${cur.name}"   // 前缀"当前课程："已按用户要求删除，只显示课程名
+            val time = ScheduleParser.timeRange(cur.start, cur.end)
+            courseText.text = cur.name
             courseDetailText.text = listOfNotNull(
                 time,
                 cur.location.ifBlank { null },
@@ -2009,25 +1925,14 @@ class MainActivity : Activity() {
                 courseDetailText.text = if (hasIcs) "" else "右上角设置 → 导入课表（ICS 文件）"
             } else {
                 // 无当前课：若接下来还有课，做下一节课提醒（当天只显示时间，跨天补日期）
-                val next = scheduleCourses
-                    .filter { it.start > now }
-                    .minByOrNull { it.start }
+                val next = scheduleCourses.firstOrNull { it.start > now }
                 if (next != null) {
-                    val fmt = java.text.SimpleDateFormat("HH:mm", java.util.Locale.CHINA)
-                    val dayFmt = java.text.SimpleDateFormat("MM-dd", java.util.Locale.CHINA)
-                    val sameDay = java.text.SimpleDateFormat("yyyyMMdd", java.util.Locale.CHINA)
-                        .format(java.util.Date(now)) == java.text.SimpleDateFormat("yyyyMMdd", java.util.Locale.CHINA)
-                        .format(java.util.Date(next.start))
-                    val time = if (sameDay) {
-                        fmt.format(java.util.Date(next.start))
-                    } else {
-                        "${dayFmt.format(java.util.Date(next.start))} ${fmt.format(java.util.Date(next.start))}"
-                    }
+                    val time = ScheduleParser.nextTime(next.start, now)
                     courseText.text = "当前无课"
                     courseDetailText.text = "${next.name} · $time 开始"   // 前缀"下一节课："已按用户要求删除
                 } else {
                     courseText.text = "当前无课"
-                    courseDetailText.text = "今天没有更多课了"
+                    courseDetailText.text = "课表中没有后续课程"
                 }
             }
         }
@@ -2071,29 +1976,10 @@ class MainActivity : Activity() {
                 }
             }
         }
-        // 输码后结果监听（不进网页也能知道签到结果）：
-        // URL 跳 #/sign/in/detail = 签到成功 → 提取考勤数据弹覆盖页（带彩带）；
-        // 5 秒未跳 → 弹「签到码无效（或网络超时）」弹窗（非 toast），后台继续检测 3 秒缓冲，
-        // 缓冲期内成功则关掉无效弹窗切到签到成功；缓冲结束仍无跳转则维持弹窗等用户「重新输入」
-        if (resultWatchActive && !signResultShown) {
-            if (curUrl.contains("#/sign/in/detail")) {
-                resultWatchActive = false
-                onSignSucceeded()
-            } else if (!invalidShown && System.currentTimeMillis() - resultWatchStartAt > 5000) {
-                invalidShown = true
-                invalidShownAt = System.currentTimeMillis()
-                showInvalidOverlay()
-            } else if (invalidShown && System.currentTimeMillis() - invalidShownAt > 3000) {
-                // 缓冲 3 秒结束仍无跳转：停止自动检测，维持无效弹窗，等用户点「重新输入」
-                resultWatchActive = false
-                saveInvalidRecord(SignRecord.STATUS_INVALID)
-                lastSubmitAt = 0L
-                DebugLog.warn("提交", "等待结束，未收到确认")
-            }
-        }
         val page = pageGeneration
+        val pending = submission
         evalJs(SignInjector.JS_DETECT_STATE) { raw ->
-            if (page != pageGeneration || isPaused || !LoginSession.isSite(webView.url)) {
+            if (page != pageGeneration || pending !== submission || isPaused || !LoginSession.isSite(webView.url)) {
                 handler.postDelayed({ pollTick() }, POLL_INTERVAL)
                 return@evalJs
             }
@@ -2103,7 +1989,7 @@ class MainActivity : Activity() {
             // 课表：每 60 秒匹配一次当前课程（本地数据，不重新拉取；无本地课表时首次会自动下载一次）
             if (System.currentTimeMillis() - lastScheduleTickAt >= 60000L) {
                 lastScheduleTickAt = System.currentTimeMillis()
-                ensureSchedule()
+                updateCourseDisplay()
             }
             handler.postDelayed({ pollTick() }, POLL_INTERVAL)
         }
@@ -2117,19 +2003,38 @@ class MainActivity : Activity() {
         // 定位中转圈默认隐藏；仅"签到页就绪 + 已登录 + 定位未拿到"时显示
         locLoadingBar?.visibility = View.GONE
         val signed = st.optBoolean("signed")
+        submission?.let { current ->
+            val now = android.os.SystemClock.elapsedRealtime()
+            when (current.step(now, signed, invalidShown)) {
+                SignAttempt.Step.CHECK_DETAIL -> {
+                    val data = Attendance.confirmed(st.optString("detail"))
+                    when {
+                        data != null -> confirmSign(data)
+                        now - current.elapsedStart >= 12000 -> timeoutSign()
+                        else -> {
+                            filling = false
+                            dismissBigCodeOverlay()
+                            showResultWaiting()
+                            statusText.text = "正在核对学校返回的签到结果…"
+                        }
+                    }
+                }
+                SignAttempt.Step.WARN -> {
+                    filling = false
+                    dismissBigCodeOverlay()
+                    invalidShown = true
+                    showInvalidOverlay()
+                }
+                SignAttempt.Step.TIMEOUT -> timeoutSign()
+                SignAttempt.Step.WAIT -> Unit
+            }
+        }
 
         when {
             signed -> {
                 signReady = false
                 signPageFirstSeenAt = 0L
                 prevSigned = true
-                // 签到完成检测（URL 已跳 #/sign/in/detail）：
-                // 提交后 30 秒内且覆盖页未显示 → 判定本次签到成功，提取考勤数据弹覆盖页。
-                // 覆盖页关闭后 lastSubmitAt 清零，之后停在 detail 页也不会再弹（用户可回签到页签下一门）
-                val inResultWindow = System.currentTimeMillis() - lastSubmitAt < 30000
-                if (inResultWindow && !signResultShown && lastSubmitAt != 0L) {
-                    onSignSucceeded()
-                }
             }
             sign || sign2 -> {
                 if (!signReady && retryLogin.visibility != View.VISIBLE) {
@@ -2156,12 +2061,6 @@ class MainActivity : Activity() {
                 panelKeyGrid?.visibility = View.VISIBLE
                 panelCodeDisplay.visibility = View.VISIBLE
                 loadingBar?.visibility = View.GONE
-                // 页面加载完成后才允许执行 JS：每次页面只清一次密码框残留
-                if (!clearedOnceForPage) {
-                    clearedOnceForPage = true
-                    evalJs(SignInjector.JS_CLEAR_SITE_CODE) { _ -> }
-                }
-                // （原"签到完成"文字判断为历史残留，槽结构下无此状态，不再执行）
                 prevSigned = false
                 if (signPageFirstSeenAt == 0L) signPageFirstSeenAt = System.currentTimeMillis()
                 if (sign && !loc && login.verified) {
@@ -2177,7 +2076,7 @@ class MainActivity : Activity() {
                     statusText.text = "签到就绪：等待定位…"
                     updateLocation()
                     if (!hasLocationPermission() && elapsed > 8000) {
-                        statusText.text = "签到就绪：需要定位权限，请在弹窗中允许"
+                        statusText.text = "学校需要精确定位。请在系统应用权限中允许定位，或查看网页。"
                         requestNeededPermissions()
                     } else if (elapsed > 12000 && System.currentTimeMillis() - lastReloadAt > 60000) {
                         lastReloadAt = System.currentTimeMillis()
@@ -2219,54 +2118,46 @@ class MainActivity : Activity() {
 
     // ------------------------------------------------------------------ 签到码输入
 
-    private fun submitCode(code: String, force: Boolean = false, source: String = SignRecord.METHOD_MANUAL, asrText: String = "", asrNote: String = "") {
-        if (filling && !force) return
+    private fun submitCode(code: String, source: String = SignRecord.METHOD_MANUAL, asrText: String = "", asrNote: String = "") {
+        if (submission != null || invalidShown || signResultShown || isPaused || !code.matches(Regex("[0-9]{4}"))) return
         if (!signReady || !LoginSession.isSite(webView.url)) {
             toast("签到页尚未就绪，请稍候再输入")
             return
         }
         filling = true
         stopListening()
-        lastSource = source
-        lastAsrText = asrText
-        lastAsrNote = asrNote
+        val current = SignAttempt(code, source, System.currentTimeMillis(),
+            android.os.SystemClock.elapsedRealtime(), asrText, asrNote)
+        submission = current
+        handler.postDelayed({
+            if (submission === current && !isDestroyed && !isPaused) timeoutSign()
+        }, 13000)
         opLog("提交", "正在提交（${if (source == SignRecord.METHOD_VOICE) "语音" else "手动"}）")
-        lastFilledCode = code
-        lastSubmitAt = System.currentTimeMillis()   // 结果判定窗口起点：URL 跳 detail = 成功，10 秒未跳 = 无效
-        resultWatchActive = true
-        resultWatchStartAt = System.currentTimeMillis()
         statusText.text = "正在向网页填写签到码…"
         addSpeechInfo("输入", "自动输入 $code")
         // 输入完成瞬间：立即弹全屏大数字 + 彩带，持续显示直到网页确认后跳转
         showBigCodeOverlay(code)
-        val gen = ++fillGen
-        evalJs(SignInjector.jsFillCode(code)) { _ ->
-            pollFillResult(gen, 0)
-        }
+        evalJs(SignInjector.jsFillCode(code)) { pollFillResult(current, 0) }
     }
 
-    /** 语音识别依据（最近一次语音提交时 MIMO 转写文本，写入签到记录追溯用） */
-    private var lastAsrText: String = ""
-    private var lastAsrNote: String = ""   // 语音识别判定过程说明（随记录落库，详情页「识别依据」展示）
-
-    private fun pollFillResult(gen: Int, attempt: Int) {
-        if (gen != fillGen) return // 已被更新的输入取代
-        if (attempt > 60) {
-            filling = false
-            resultWatchActive = false   // 输入超时：取消结果监听（不是签到码无效）
-            statusText.text = "自动输入超时，请手动输入"
-            DebugLog.warn("提交", "网页输入确认超时")
-            toast("自动输入超时，请手动输入")
-            saveInvalidRecord(SignRecord.STATUS_INJECT_FAIL)   // 自动输入失败 → 写入记录
-            dismissBigCodeOverlay()
+    private fun pollFillResult(current: SignAttempt, attempt: Int) {
+        if (current !== submission || !filling || isDestroyed) return
+        if (android.os.SystemClock.elapsedRealtime() - current.elapsedStart > 8000) {
+            if (!isPaused) timeoutSign()
             return
         }
+        if (isPaused) {
+            handler.postDelayed({ pollFillResult(current, attempt) }, 500)
+            return
+        }
+        if (!LoginSession.isSite(webView.url)) return
         evalJs(SignInjector.JS_CHECK_FILL) { res ->
+            if (current !== submission || !filling || isDestroyed) return@evalJs
             when {
                 res == "ok" -> {
                     filling = false
                     statusText.text = "正在签到"
-                    addSpeechInfo("输入", "自动输入 $lastFilledCode 完成，等待签到结果")
+                    addSpeechInfo("输入", "自动输入 ${current.code} 完成，等待签到结果")
                     opLog("提交", "网页已确认输入（第${attempt}次检查）")
                     // 网页已确认输入完成：收起大数字浮层（彩带停止），键盘位显示大转圈过渡等结果判定
                     dismissBigCodeOverlay()
@@ -2281,54 +2172,52 @@ class MainActivity : Activity() {
                         dismissBigCodeOverlay()
                     } else {
                         filling = false
-                        resultWatchActive = false   // 注入失败：取消结果监听
+                        finishSubmission(SignRecord.STATUS_INJECT_FAIL)
                         val reason = res.removePrefix("fail:")
                         statusText.text = "网页未确认输入，请点「查看网页」手动签到"
                         addSpeechInfo("输入", "自动输入失败：$reason")
                         DebugLog.warn("提交", "网页未确认输入")
                         toast("自动输入失败，请手动输入或直接在页面上操作")
-                        saveInvalidRecord(SignRecord.STATUS_INJECT_FAIL)   // 自动输入失败 → 写入记录
                         dismissBigCodeOverlay()
                     }
                 }
-                else -> handler.postDelayed({ pollFillResult(gen, attempt + 1) }, 120)
+                else -> handler.postDelayed({ pollFillResult(current, attempt + 1) }, 120)
             }
         }
     }
 
     // ------------------------------------------------------------------ 签到结果判定与覆盖页
 
-    /** 签到成功：从网页正文提取课程名与考勤统计 → 弹出签到完成覆盖页（带彩带） */
-    private fun onSignSucceeded() {
-        if (successHandling) return   // 防重入：resultWatch 分支与 handleState signed 分支同一轮都可能触发
-        successHandling = true
-        opLog("提交", "签到成功：URL 跳转 detail 详情页")
-        invalidShown = false                       // 若无效弹窗显示中（缓冲期内成功）→ 先关掉
+    private fun finishSubmission(status: Int, attendance: Attendance? = null) {
+        val current = submission ?: return
+        submission = null
+        filling = false
+        val course = ScheduleParser.current(scheduleCourses, current.submittedAt)
+        records.save(current.record(status, System.currentTimeMillis(), currentVersion(), attendance, course))
+    }
+
+    private fun timeoutSign() {
+        finishSubmission(SignRecord.STATUS_INVALID)
+        dismissBigCodeOverlay()
+        hideResultWaiting()
+        if (!invalidShown) showInvalidOverlay()
+        invalidShown = true
+        DebugLog.warn("提交", "未收到学校确认，请核对网页结果")
+    }
+
+    private fun confirmSign(data: Attendance) {
+        finishSubmission(SignRecord.STATUS_SUCCESS, data)
+        opLog("提交", "学校已确认签到完成")
+        invalidShown = false
         invalidOverlay?.visibility = View.GONE
-        resultWatchActive = false
-        hideResultWaiting()                        // 收掉结果等待转圈
-        vibrateHeavy()                             // 签到成功震动反馈（紧实有力的单震）
-        // URL 已跳 detail = 签到成功：立即弹覆盖页（先显示「签到成功 / 加载考勤数据中…」），
-        // 不给用户"键盘消失后干等"的空白期；考勤数据异步就绪后由 extract() 原位更新，不再二次弹窗。
-        showSignResultOverlay(loading = true)
-        // 后台解析 detail 页正文（页面异步渲染，最多重试 8 次 × 600ms ≈ 4.8 秒）；
-        // 跳 detail 瞬间正文是「课堂签到统计」占位 + 「正在验证中...」+ 课程总学时 0，
-        // 此时抓取会得到全 0 的错误数据（实测 600ms 后课程名/总学时/考勤数才返回）。
-        fun extract(attempt: Int) {
-            evalJs("(function(){try{return document.body.innerText||''}catch(e){return ''}})()") { text ->
-                val t = text ?: ""
-                val dataLoaded = t.contains("签到完成") && !t.contains("正在验证中") &&
-                    Regex("旷课学时\\s*\\d+\\s*/\\s*课程总学时\\s*[1-9]\\d*").containsMatchIn(t)
-                if (dataLoaded || attempt >= 8) {
-                    parseSignResult(t)   // 原位更新覆盖页考勤卡（课程名/学时/比例/四格，替换 loading 文案）
-                    saveSuccessRecord()  // 签到成功：解析数据 → 本地记录（v3.2.5 起不再截图，直接弹覆盖页）
-                    successHandling = false
-                } else {
-                    handler.postDelayed({ extract(attempt + 1) }, 600)
-                }
-            }
-        }
-        extract(0)
+        dismissBigCodeOverlay()
+        hideResultWaiting()
+        vibrateHeavy()
+        resultCourseText?.text = data.course.ifBlank { "学校已确认签到" }
+        resultHoursText?.text = data.hours.ifBlank { "学时数据暂不可用" }
+        resultRatioText?.text = data.ratio.ifBlank { "—" }
+        resultStatsText?.text = data.stats.ifBlank { "请在学校考勤页查看统计" }
+        showSignResultOverlay()
     }
 
     /** 输码后结果判定中：键盘位显示大大大转圈过渡，键盘与四位横线隐藏；
@@ -2350,44 +2239,9 @@ class MainActivity : Activity() {
         panelTitleText.setTextColor(if (signReady) TEXT else SUB)
     }
 
-    /** 解析 detail 页正文：课程名 + 学勤预警 + 考勤四格（真实结构：签到完成/课程名/考勤统计/学勤预警/旷课学时x/课程总学时y/比例%/正常n/请假n/迟到n/旷课n） */
-    private fun parseSignResult(text: String) {
-        resultCourseText?.text = ""
-        resultHoursText?.text = "旷课学时 0 / 课程总学时 0"
-        resultRatioText?.text = "0.00%"
-        resultStatsText?.text = "正常 0    请假 0    迟到 0    旷课 0"
-        val lines = text.split("\n").map { it.trim() }.filter { it.isNotEmpty() }
-        val idx = lines.indexOf("签到完成")
-        if (idx >= 0 && idx + 1 < lines.size) {
-            resultCourseText?.text = lines[idx + 1]
-        }
-        val reHours = Regex("旷课学时\\s*(\\d+)\\s*/\\s*课程总学时\\s*(\\d+)")
-        reHours.find(text)?.let { m ->
-            resultHoursText?.text = "旷课学时 ${m.groupValues[1]} / 课程总学时 ${m.groupValues[2]}"
-        }
-        val reRatio = Regex("(\\d+\\.\\d+)%")
-        reRatio.find(text)?.let { m -> resultRatioText?.text = m.groupValues[1] + "%" }
-        val reStats = Regex("正常\\s*(\\d+).*?请假\\s*(\\d+).*?迟到\\s*(\\d+).*?旷课\\s*(\\d+)", RegexOption.DOT_MATCHES_ALL)
-        reStats.find(text)?.let { m ->
-            resultStatsText?.text = "正常 ${m.groupValues[1]}    请假 ${m.groupValues[2]}    迟到 ${m.groupValues[3]}    旷课 ${m.groupValues[4]}"
-        }
-        // 数据就绪：收起加载转圈，考勤统计卡与课程名做淡入 + 轻微上移过渡——
-        // 替代旧版"loading 文案瞬间被替换成真实数据"的生硬跳变
-        resultLoadingBar?.visibility = View.GONE
-        resultStatsCard?.let {
-            it.alpha = 0f
-            it.translationY = dp(8).toFloat()
-            it.animate().alpha(1f).translationY(0f).setDuration(260).start()
-        }
-        resultCourseText?.let {
-            it.alpha = 0f
-            it.animate().alpha(1f).setDuration(260).setStartDelay(60).start()
-        }
-    }
-
     /** 5 秒内未收到确认时先提示用户，再等待 3 秒。 */
     private fun showInvalidOverlay() {
-        if (resultWatchActive) DebugLog.warn("提交", "5 秒内未收到确认，继续检查 3 秒")
+        if (submission != null) DebugLog.warn("提交", "5 秒内未收到确认，继续检查 3 秒")
         // 继续等待延迟回包，避免同一次提交同时写入失败和成功。
         hideResultWaiting()                        // 收掉结果等待转圈
         vibrateDouble()                            // 失败：快速震动两下
@@ -2400,11 +2254,9 @@ class MainActivity : Activity() {
 
     /** 关闭无效弹窗 → 恢复键盘，可重输 */
     private fun dismissInvalidOverlay() {
-        if (invalidShown && resultWatchActive) saveInvalidRecord(SignRecord.STATUS_INVALID)
+        if (invalidShown) finishSubmission(SignRecord.STATUS_INVALID)
         invalidShown = false
         invalidOverlay?.visibility = View.GONE
-        resultWatchActive = false
-        lastSubmitAt = 0L
         manualCode = ""
         updatePanelDisplay()
         statusText.text = "签到就绪"
@@ -2416,64 +2268,7 @@ class MainActivity : Activity() {
     private fun currentVersion(): String =
         try { packageManager.getPackageInfo(packageName, 0).versionName ?: "" } catch (e: Exception) { "" }
 
-    /** 保存签到成功记录：解析数据 → 本地记录。v3.2.5 起不再生成网页截图
-     *  （截图通道影响签到流程流畅性，已整体移除；详情页亦不再展示截图区） */
-    private fun saveSuccessRecord() {
-        try {
-            val now = System.currentTimeMillis()
-            val courseName = resultCourseText?.text?.toString().orEmpty()
-            // 上课时间窗：从本地课表匹配（与首页课程卡片同规则，下课后 5 分钟内仍算该课）
-            val cur = scheduleCourses.firstOrNull { now >= it.start && now <= it.end + 5 * 60 * 1000L }
-            val rec = SignRecord(
-                status = SignRecord.STATUS_SUCCESS,
-                courseName = courseName,
-                courseStart = cur?.start ?: 0,
-                courseEnd = cur?.end ?: 0,
-                code = lastFilledCode,
-                method = lastSource,
-                tsSubmit = lastSubmitAt,
-                tsResult = now,
-                statsText = resultStatsText?.text?.toString().orEmpty(),
-                hoursText = resultHoursText?.text?.toString().orEmpty(),
-                ratioText = resultRatioText?.text?.toString().orEmpty(),
-                appVersion = currentVersion(),
-                asrText = if (lastSource == SignRecord.METHOD_VOICE) lastAsrText else "",
-                note = if (lastSource == SignRecord.METHOD_VOICE) lastAsrNote else ""
-            )
-            recordStore.insert(rec)
-            opLog("记录", "签到成功已记录（${if (lastSource == SignRecord.METHOD_VOICE) "语音" else "手动"}）")
-        } catch (e: Exception) {
-            DebugLog.warn("记录", "成功记录写入失败")
-        }
-    }
-
-    /** 失败类记录：签到码无效（STATUS_INVALID）/ 自动输入失败（STATUS_INJECT_FAIL） */
-    private fun saveInvalidRecord(status: Int) {
-        try {
-            val now = System.currentTimeMillis()
-            val rec = SignRecord(
-                status = status,
-                code = lastFilledCode,
-                method = lastSource,
-                tsSubmit = lastSubmitAt,
-                tsResult = now,
-                appVersion = currentVersion(),
-                asrText = if (lastSource == SignRecord.METHOD_VOICE) lastAsrText else "",
-                note = if (lastSource == SignRecord.METHOD_VOICE) lastAsrNote else ""
-            )
-            recordStore.insert(rec)
-            opLog("记录", if (status == SignRecord.STATUS_INVALID)
-                "已记录未确认结果"
-            else "已记录自动输入失败")
-        } catch (e: Exception) {
-            DebugLog.warn("记录", "失败记录写入异常")
-        }
-    }
-
-
-
-    /** 显示签到完成覆盖页（淡入 + 成功彩带） */
-    private fun showSignResultOverlay(loading: Boolean = false) {
+    private fun showSignResultOverlay() {
         if (signResultShown) return
         signResultShown = true
         prevSigned = true
@@ -2482,17 +2277,7 @@ class MainActivity : Activity() {
         // 覆盖页关闭后由签到页状态机（signReady=true）自动恢复显示
         panelCodeDisplay?.visibility = View.GONE
         launchConfetti()   // 成功彩带（盖在覆盖页之上）
-        if (loading) {
-            // 先弹部分内容：URL 已跳 detail = 签到成功，但考勤数据还在异步加载——立即给出成功反馈，
-            // 数据就绪后由 updateSignResultData() 原位填入（不再二次弹窗）
-            resultCourseText?.text = "正在加载考勤数据…"
-            resultHoursText?.text = "—"
-            resultRatioText?.text = "—"
-            resultStatsText?.text = "—"
-            resultLoadingBar?.visibility = View.VISIBLE
-            resultStatsCard?.alpha = 1f
-            resultStatsCard?.translationY = 0f
-        }
+        resultLoadingBar?.visibility = View.GONE
         val ov = resultOverlay ?: return
         ov.alpha = 0f
         ov.scaleX = 0.96f
@@ -2507,7 +2292,6 @@ class MainActivity : Activity() {
         signResultShown = false
         stopConfetti()
         resultOverlay?.visibility = View.GONE
-        lastSubmitAt = 0L     // 结果窗口失效：后续停在 detail 页不再触发覆盖页
         prevSigned = false    // 允许导航回签到页
         statusText.text = "签到就绪"
         // 无条件整页导航回签到页（不依赖 URL 判断——前端 SPA 可能 hash 已变但视图未切，卡在 detail 导致面板一直加载）。
@@ -2529,6 +2313,7 @@ class MainActivity : Activity() {
         val current = packageManager.getPackageInfo(packageName, 0).versionName ?: "0.0.0"
         UpdateChecker.check(current) { result ->
             runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
                 result.onSuccess { info ->
                     if (info != null) {
                         updateInfo = info
@@ -2704,19 +2489,17 @@ class MainActivity : Activity() {
 
     // ------------------------------------------------------------------ 语音识别
 
-    /** 小米 MIMO 云端持续切片引擎：持续录音，每 3 秒上传最近 10 秒（重叠 7 秒）；两步方案：ASR 转写 + flash 综合判断；auto=true 为自动监听模式 */
-    private fun startMimoListening(auto: Boolean = false) {
+    /** 小米 MIMO 云端持续切片引擎：持续录音，每 3 秒上传最近 10 秒（重叠 7 秒）；ASR 转写后在本地匹配 */
+    private fun startMimoListening() {
         stopListeningQuiet()
         val key = credStore.mimoApiKey() ?: return
-        opLog("监听", "启动 MIMO 语音监听（${if (auto) "自动" else "手动"}）")
+        opLog("监听", "开始语音识别")
         // ASR 专用模型纯转写，本地四步算法提取签到码（不调用大模型）
         val engine = MiMoSpeechEngine(key, credStore.mimoBaseUrl(), credStore.mimoAsrModel())
         mimoEngine = engine
         listening = true
         startWaveAnim()   // 声波条：监听中波形起伏（隐式录音指示）
-        mimoRestartCount = 0
         mimoSliceCount = 0
-        heardPool.clear()
         // 监听代际：本次监听的唯一编号；旧代际（上一轮监听）残留回调一律丢弃
         mimoEpoch++
         val epoch = mimoEpoch
@@ -2739,17 +2522,15 @@ class MainActivity : Activity() {
                 val clean = text.trim()
                 if (clean.isEmpty()) {
                     addSpeechInfo("MIMO", "切片 $mimoSliceCount 识别结果：空")
-                    return   // 空切片不交 LLM（最长段 0 位 ≤2）
+                    return
                 }
                 addSpeechInfo("MIMO", "切片 $mimoSliceCount 转写：$clean")
-                heardPool.addLast(clean)
-                while (heardPool.size > 10) heardPool.removeFirst()
                 // 本地快速路径：四步提取（去噪声→数字替换→分段→取最长段），纯本地不调用大模型
-                val code = extractCode(clean)
+                val code = SpeechCode.extract(clean)
                 if (code != null) {
                     opLog("识别", "语音匹配成功")
                     submitCode(
-                        code, source = SignRecord.METHOD_VOICE, asrText = heardPool.joinToString(" "),
+                        code, source = SignRecord.METHOD_VOICE, asrText = clean.take(1500),
                         asrNote = "本地快速匹配：转写切片经四步提取（去噪声→数字替换→分段→取最长段）检测到签到码「$code」，直接提交"
                     )
                     return
@@ -2761,38 +2542,16 @@ class MainActivity : Activity() {
                 if (epoch != mimoEpoch || !listening) return   // 旧代际残留，丢弃
                 DebugLog.warn("识别", "语音识别请求失败")
                 addSpeechInfo("MIMO", "错误：$message")
-                // 自动监听模式：Key 无效 / 麦克风失败等致命错误直接停止；
-                // 网络类错误（DNS 解析失败/连接超时/断网）持续自动重试，不限制次数——课堂不能因网络波动漏签
-                val fatal = message.contains("API Key") || message.contains("麦克风") ||
-                        message.contains("初始化") || message.contains("Key") ||
-                        message.contains("401") || message.contains("403") ||
-                        message.contains("模型") || message.contains("model")
-                val netErr = message.contains("Unable to resolve") || message.contains("connect") ||
-                        message.contains("timeout") || message.contains("网络") ||
-                        message.contains("Socket") || message.contains("Failed") || message.contains("refused")
-                if (auto && !fatal) {
-                    if (!netErr && mimoRestartCount >= 3) {
-                        mimoEngine = null
-                        listening = false
-                        toast(message)
-                        if (signReady) statusText.text = "签到就绪"
-                        return
-                    }
-                    handler.postDelayed({
-                        if (!listening && signReady && credStore.autoListen()) maybeAutoListen()
-                    }, 4000)
-                    return
-                }
-                mimoEngine = null
-                listening = false
-                toast(message)
-                if (signReady) statusText.text = "签到就绪"
+                // Transient failures recover on the next slice. Fatal errors must release the recorder.
+                val fatal = listOf("API Key", "麦克风", "录音", "初始化", "401", "403", "模型", "地址")
+                    .any(message::contains)
+                if (!fatal) return
+                listenPaused = true
+                stopListeningQuiet()
+                toast("$message。语音已暂停，仍可手动输入。")
             }
         })
     }
-
-    /** 当前监听代际是否已过期（监听已停止或被新一轮取代） */
-    private fun epochStale(): Boolean = !listening
 
     /** 自动监听：登录进入签到页后自动开始持续切片识别（仅 MIMO 引擎 + 已配 Key） */
     private fun maybeAutoListen() {
@@ -2805,8 +2564,8 @@ class MainActivity : Activity() {
         if (!signPanelShown) return
         if (signResultShown) return   // 签到完成覆盖页显示中不监听
         if (invalidShown) return      // 签到码无效弹窗显示中不监听（用户在查看结果/操作弹窗）
-        if (listening || filling) return
-        if (!signReady) return
+        if (listening || submission != null) return
+        if (!signReady || !login.verified || !LoginSession.isSite(webView.url)) return
         if (!hasRecordPermission()) return
         // 语音识别仅 MIMO 云端引擎（系统识别已移除）：没填 API Key 就禁用语音识别
         if (credStore.mimoApiKey().isNullOrBlank()) {
@@ -2816,197 +2575,17 @@ class MainActivity : Activity() {
             }
             return
         }
-        startMimoListening(auto = true)
-    }
-
-    /**
-     * 从识别文本中提取 4 位数字签到码（本地快速规则，提取不出时交给 LLM 综合判断）。
-     * 支持：阿拉伯数字、中文数字（零幺二两三四五六七八九洞）、
-     * 数位词（千/百/十）直接剔除（如"两千五百八十八"→2588）、
-     * 前后任意口语噪声（"签到码是2588"等）、逐位报数（"2 5 8 8"或"二五八八"）。
-     * 纯本地提取，不调用大模型；提取不出返回 null，继续监听下一切片。
-     */
-    // 标点+空白：匹配中英文全部标点符号（\p{P}）和所有空白字符（\s），第一步统一清除
-    private val punctSpaceRegex = Regex("[\\p{P}\\s]")
-
-    // 语气词 + 残留英文字母：第二步数字替换后，剩下的英文字母都是噪声（one/two 等已替换为阿拉伯数字）
-    private val fillerAndAlphaRegex = Regex("[啊呀吧呢啦哦嗯哎唉喂嘿哈哼呃噢喔哇嘛么呐嗷唔嗨哟哩咧喽呗哒嘞嗳诶呸嘻吓呼呵啐哏唷嗬a-zA-Z]")
-
-    /** 第二步：汉字数字（大小写）、口语变体、英文数字单词 → 纯阿拉伯数字 */
-    private fun toArabicDigits(s: String): String {
-        var r = s
-        // 英文数字单词（按字母长度降序，避免短词先匹配破坏长词）
-        val enMap = listOf(
-            "seven" to "7", "eight" to "8", "three" to "3", "zero" to "0",
-            "four" to "4", "five" to "5", "nine" to "9", "one" to "1",
-            "two" to "2", "six" to "6", "ten" to "10"
-        )
-        for ((en, d) in enMap) {
-            r = Regex("(?i)$en").replace(r, d)
-        }
-        // 口语变体：幺=1、两/俩=2、仨=3
-        r = r.replace("幺", "1").replace("两", "2").replace("俩", "2").replace("仨", "3")
-        // 汉字大写数字
-        r = r.replace("壹", "1").replace("贰", "2").replace("叁", "3").replace("肆", "4")
-            .replace("伍", "5").replace("陆", "6").replace("柒", "7").replace("捌", "8")
-            .replace("玖", "9").replace("拾", "10")
-        // 汉字小写数字
-        r = r.replace("零", "0").replace("一", "1").replace("二", "2").replace("三", "3")
-            .replace("四", "4").replace("五", "5").replace("六", "6").replace("七", "7")
-            .replace("八", "8").replace("九", "9").replace("十", "10")
-        return r
-    }
-
-    /** 第三步分段：两个阿拉伯数字之间 ≥ minGap 个非数字字符才切分为新段；
-     *  间隔 0-1 个字符（语气词/单字废话）视为同一段，还原老师连续报码 */
-    private fun splitByDigitGap(s: String, minGap: Int = 2): List<String> {
-        val segments = mutableListOf<String>()
-        val current = StringBuilder()
-        var gap = 0
-        for (c in s) {
-            if (c.isDigit()) {
-                if (gap >= minGap && current.isNotEmpty()) {
-                    segments.add(current.toString())
-                    current.clear()
-                }
-                current.append(c)
-                gap = 0
-            } else {
-                gap++
-            }
-        }
-        if (current.isNotEmpty()) segments.add(current.toString())
-        return segments
-    }
-
-    /**
-     * 从语音转写文本中提取 4 位签到码（本地快速路径）。
-     *
-     * 四步流程：
-     * ①去标点空格 → ②汉字/口语/英文数字替换为阿拉伯 → ③去语气词残留英文 → ④按数字间≥2非数字字符分段
-     * 然后取最长段：≤3位直接失败（纯本地不调大模型）；==4位即签到码；
-     * >4位分析重复报码（前缀循环/前4位再次出现则取前4位，否则失败）。
-     */
-    private fun extractCode(text: String): String? {
-        if (text.isBlank()) {
-            return null
-        }
-        // 第一步：去标点、空格（中英文全部标点）
-        var s = punctSpaceRegex.replace(text, "")
-        if (s.isEmpty()) return null
-        // 第二步：汉字/口语/英文数字 → 阿拉伯数字
-        s = toArabicDigits(s)
-        // 第三步：去语气词和残留英文字母（英文数字已替换，剩余英文都是噪声）
-        s = fillerAndAlphaRegex.replace(s, "")
-        if (s.isEmpty()) return null
-        // 第四步：分段（两个数字之间 ≥2 个非数字字符才分段）
-        val segments = splitByDigitGap(s, minGap = 2)
-        if (segments.isEmpty()) return null
-        // 第五步：取最长段判定
-        val longest = segments.maxByOrNull { it.length }!!
-        return when {
-            longest.length <= 3 -> {
-                null
-            }
-            longest.length == 4 -> {
-                longest
-            }
-            else -> {
-                // >4位：分析重复报码
-                val prefix4 = longest.substring(0, 4)
-                val rest = longest.substring(4)
-                // 情况1：第二遍被截断（1234123/123412/12341）→ rest 是 prefix4 的前缀
-                // 情况2：中间掺杂其他数字（1234551234）→ prefix4 在串内再次出现
-                if (repeatPrefixMatch(prefix4, rest) || longest.indexOf(prefix4, 1) > 0) {
-                    prefix4
-                } else {
-                    null
-                }
-            }
-        }
-    }
-
-    /** 是否标准数字字（阿拉伯+中文数字字） */
-    private fun isDigitChar(c: Char): Boolean =
-        (c in '0'..'9') || c == '零' || c == '洞' || c == '幺' || c == '一' || c == '二' ||
-            c == '两' || c == '三' || c == '四' || c == '五' || c == '六' || c == '七' ||
-            c == '八' || c == '九'
-
-    /** 数字段之间的间隔是否只含标点/空白（可拼接），含任何实义文字/字母则不可拼 */
-    private fun isPunctGap(gap: String): Boolean {
-        val punct = "，。、！？；：,.!?;:'\"“”‘’（）()…～~·—-_=+/\\ \t\n"
-        return gap.all { it in punct }
-    }
-
-    /** 连续数字字段（可含中文数字字）→ 阿拉伯数字串 */
-    private fun segToDigits(seg: String): String {
-        return seg.map { c ->
-            when (c) {
-                in '0'..'9' -> c
-                '零', '洞' -> '0'
-                '幺', '一' -> '1'
-                '二', '两' -> '2'
-                '三' -> '3'
-                '四' -> '4'
-                '五' -> '5'
-                '六' -> '6'
-                '七' -> '7'
-                '八' -> '8'
-                '九' -> '9'
-                else -> c
-            }
-        }.joinToString("")
-    }
-
-    /** 完整码4位 + 剩余位是否构成循环前缀重复：剩余每个字符依次等于完整码对应循环位（rest[i] == code4[i % 4]） */
-    private fun repeatPrefixMatch(code4: String, rest: String): Boolean {
-        if (rest.isEmpty()) return true
-        for (i in rest.indices) {
-            if (rest[i] != code4[i % 4]) return false
-        }
-        return true
-    }
-
-    /** 返回转写中最长连续标准数字字字段（原样，未转阿拉伯），无则 null */
-    private fun longestDigitSegment(text: String): String? {
-        val digitSet = setOf('0','1','2','3','4','5','6','7','8','9',
-            '零','洞','幺','一','二','两','三','四','五','六','七','八','九')
-        var bestStart = -1
-        var bestLen = 0
-        var p = 0
-        while (p < text.length) {
-            if (text[p] in digitSet) {
-                val st = p
-                while (p < text.length && text[p] in digitSet) p++
-                val len = p - st
-                if (len > bestLen) { bestLen = len; bestStart = st }
-            } else p++
-        }
-        return if (bestLen == 0) null else text.substring(bestStart, bestStart + bestLen)
-    }
-
-    /** 候选4位码是否为「重复报码被截断的尾部」：heardPool 某条转写里有比它更长、末尾恰为该码（阿拉伯比较）的连续段，返回该长段阿拉伯串 */
-    private fun findTailOfLongerSegment(code: String): String? {
-        for (t in heardPool) {
-            val seg = longestDigitSegment(t) ?: continue
-            if (seg.length > 4) {
-                val d = segToDigits(seg)
-                if (d.endsWith(code)) return d
-            }
-        }
-        return null
+        startMimoListening()
     }
 
     private fun stopListening() {
         if (!listening) return
         opLog("监听", "停止 MIMO 语音监听（主动）")
-        try { mimoEngine?.stop() } catch (e: Exception) {}
-        mimoEngine = null
-        listening = false
-        stopWaveAnim()
+        stopListeningQuiet()
     }
 
     private fun stopListeningQuiet() {
+        mimoEpoch++
         try { mimoEngine?.stop() } catch (e: Exception) {}
         mimoEngine = null
         listening = false
@@ -3082,6 +2661,10 @@ class MainActivity : Activity() {
             showWaveHint("未开启自动监听 · 可在设置开启")
             return
         }
+        if (!hasRecordPermission()) {
+            permissionsLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
+            return
+        }
         if (credStore.mimoApiKey().isNullOrBlank()) {
             showWaveHint("未配置 MIMO API Key")
             return
@@ -3109,8 +2692,9 @@ class MainActivity : Activity() {
 
     /** 原生定位：请求位置并在时间下方显示经纬度（N/S/E/W + 度数，原始精度） */
     private fun updateLocation() {
+        if (isPaused || !signPanelShown) return
         if (!hasLocationPermission()) {
-            locDisplayText?.text = "定位中"
+            locDisplayText?.text = "未授权定位"
             return
         }
         try {
@@ -3127,15 +2711,16 @@ class MainActivity : Activity() {
             // 节流：每 10 秒注册一次位置更新监听，避免频繁请求
             if (System.currentTimeMillis() - lastLocReqAt > 10000) {
                 lastLocReqAt = System.currentTimeMillis()
-                try {
-                    lm.requestLocationUpdates(provider, 5000L, 0f, locationListener)
-                } catch (e: Exception) {}
+                lm.requestLocationUpdates(provider, 5000L, 0f, locationListener)
             }
             // 立即显示最后已知位置
             val last = lm.getLastKnownLocation(provider)
             if (last != null) {
                 locDisplayText?.text = formatLocation(last.latitude, last.longitude)
             }
+        } catch (e: SecurityException) {
+            lastLocReqAt = 0
+            locDisplayText?.text = "定位权限已关闭，请在系统设置中开启"
         } catch (e: Exception) {
             locDisplayText?.text = "定位失败"
         }
@@ -3145,7 +2730,7 @@ class MainActivity : Activity() {
     private fun formatLocation(lat: Double, lng: Double): String {
         val ns = if (lat >= 0) "N" else "S"
         val ew = if (lng >= 0) "E" else "W"
-        return "$ns ${String.format("%.1f", Math.abs(lat))}°, $ew ${String.format("%.1f", Math.abs(lng))}°"
+        return "$ns ${String.format(java.util.Locale.ROOT, "%.1f", Math.abs(lat))}°, $ew ${String.format(java.util.Locale.ROOT, "%.1f", Math.abs(lng))}°"
     }
 
     /** 定位更新回调：位置变化时刷新经纬度显示 */
@@ -3159,38 +2744,27 @@ class MainActivity : Activity() {
         override fun onProviderDisabled(provider: String) {}
     }
 
+    private var requestedLocation = false
+
     private fun requestNeededPermissions() {
-        // 首次引导显示中不自动弹权限：系统权限弹窗只能由引导第二步"授予权限"按钮激活
-        if (guideOverlay?.visibility == View.VISIBLE) return
-        val need = mutableListOf<String>()
-        if (!hasRecordPermission()) need.add(Manifest.permission.RECORD_AUDIO)
-        if (!hasLocationPermission()) {
-            need.add(Manifest.permission.ACCESS_FINE_LOCATION)
-            need.add(Manifest.permission.ACCESS_COARSE_LOCATION)
-        }
-        if (need.isNotEmpty()) requestPermissions(need.toTypedArray(), REQ_PERMS)
+        if (requestedLocation || isPaused || guideOverlay?.visibility == View.VISIBLE) return
+        requestedLocation = true
+        permissionsLauncher.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION,
+            Manifest.permission.ACCESS_COARSE_LOCATION))
     }
 
-    override fun onRequestPermissionsResult(
-        requestCode: Int,
-        permissions: Array<out String>,
-        grantResults: IntArray
-    ) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode != REQ_PERMS) return
+    private val permissionsLauncher = registerForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.RequestMultiplePermissions()
+    ) { permissions ->
         val cb = pendingGeoCallback
         val origin = pendingGeoOrigin
         if (cb != null) {
             pendingGeoCallback = null
             pendingGeoOrigin = null
-            if (hasLocationPermission()) {
-                cb.invoke(origin!!, true, false)
-                handler.postDelayed({ webView.reload() }, 300)
-            } else {
-                cb.invoke(origin!!, false, false)
-            }
+            if (origin != null) cb.invoke(origin, ::webView.isInitialized && hasLocationPermission() &&
+                LoginSession.isSite(origin) && LoginSession.isSite(webView.url), false)
         }
-        if (!hasRecordPermission()) {
+        if (Manifest.permission.RECORD_AUDIO in permissions && !hasRecordPermission()) {
             // 引导界面期间不弹"未授权麦克风"toast（避免盖在首次引导上），记录等引导结束后补弹
             if (guideOverlay?.visibility == View.VISIBLE) {
                 pendingRecordToast = true

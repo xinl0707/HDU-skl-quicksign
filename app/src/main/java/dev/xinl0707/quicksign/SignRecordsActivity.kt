@@ -16,8 +16,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextButton
@@ -53,12 +51,7 @@ class SignRecordsActivity : ComponentActivity() {
             val id = deleting
             error = null
             try {
-                records = withContext(Dispatchers.IO) {
-                    SignRecordStore(applicationContext).use { store ->
-                        if (id != null) store.deleteRecord(id)
-                        store.summaries()
-                    }
-                }
+                records = RecordRepository(applicationContext).listAfterDeleting(id)
             } catch (e: android.database.SQLException) {
                 error = if (id == null) "读取失败" else "删除或刷新失败，请刷新核对"
             } finally {
