@@ -149,7 +149,15 @@ class CredentialStore(context: Context) {
     /** 记录同意信息（时间/版本/设备）到本地 */
     fun setDisclaimerAccepted(record: String) {
         prefs.edit().putBoolean("disclaimer_accepted", true)
-            .putString("disclaimer_record", record).apply()
+            .putString("disclaimer_record", record)
+            .putString("guide_step", GuideStep.START.name).apply()
+    }
+
+    // Existing installs have consent but no pending step.
+    internal fun pendingGuide() = GuideStep.restore(prefs.getString("guide_step", null))
+
+    internal fun setGuide(step: GuideStep?) {
+        prefs.edit().putString("guide_step", step?.name).apply()
     }
 
     /** 读取免责声明同意记录（含时间/版本/设备信息） */

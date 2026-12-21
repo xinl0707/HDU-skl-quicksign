@@ -38,7 +38,7 @@ import android.widget.TextView
  */
 class SettingsActivity : ComponentActivity() {
 
-    private var firstRun = false   // 首次引导模式：隐藏返回按钮、拦截系统返回键，只能点右上角保存离开
+    private var firstRun = false   // 首次设置仅在明确保存时写入账号
     private lateinit var credStore: CredentialStore
     private lateinit var userInput: EditText
     private lateinit var passInput: EditText
@@ -160,7 +160,7 @@ class SettingsActivity : ComponentActivity() {
         credStore = CredentialStore(this)
         buildUi()
         onBackPressedDispatcher.addCallback(this) {
-            if (firstRun) snack("请填写账号和密码，再点右上角「保存」。")
+            if (firstRun) finish()
             else closeSettings()
         }
     }
@@ -527,7 +527,7 @@ class SettingsActivity : ComponentActivity() {
 
         // ========== 账号与安全 ==========
         val accountBlock = block("账号与安全")
-        accountBlock.addView(label(if (firstRun) "填写数字杭电账号后，点右上角保存。"
+        accountBlock.addView(label(if (firstRun) "填写数字杭电账号后，点右上角保存。返回上一步可选择网页登录。"
             else "完整的账号和密码会自动保存在本机。更换学号后需重新输入密码。", 13f, SUB).apply {
             setLineSpacing(0f, 1.15f)
             setPadding(0, 0, 0, dp(12))
@@ -855,6 +855,13 @@ class SettingsActivity : ComponentActivity() {
         ).apply { topMargin = dp(8) })
         root.addView(aboutBlock, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) })
         val appInfo = block("关于应用")
+        appInfo.addView(linkRow("使用引导", "重新查看签到步骤、权限和登录方式") {
+            val dialog = androidx.activity.ComponentDialog(this, android.R.style.Theme_DeviceDefault_NoActionBar)
+            dialog.setContentView(androidx.compose.ui.platform.ComposeView(this).apply {
+                setContent { QuickSignTheme { Guide(done = { dialog.dismiss() }) } }
+            })
+            dialog.show()
+        })
         // 免责声明 + 版本 行
         val disclaimerRow = linkRow("免责声明", "查看完整版（随版本更新）") { showDisclaimer() }
         appInfo.addView(disclaimerRow, LinearLayout.LayoutParams(
@@ -990,9 +997,9 @@ class SettingsActivity : ComponentActivity() {
     private var voiceDirty = false
     private val credSaveRunnable = Runnable { saveChanges() }
 
-    private fun saveChanges() {
+    private fun saveChanges(confirm: Boolean = false) {
         handler.removeCallbacks(credSaveRunnable)
-        if (accountDirty) {
+        if (accountDirty && (!firstRun || confirm)) {
             val user = userInput.text.toString().trim()
             val password = passInput.text.toString()
             if (user.isNotEmpty() && password.isNotEmpty()) {
@@ -1043,7 +1050,8 @@ class SettingsActivity : ComponentActivity() {
             warn("无法保存", "学号和密码不能为空")
             return false
         }
-        saveChanges()
+        saveChanges(confirm = true)
+        if (firstRun) credStore.setGuide(null)
         DebugLog.info("设置", "保存设置（自动登录=${credStore.autoLogin()}，自动监听=${credStore.autoListen()}）")
         snack("设置已保存")
         if (close) finish()

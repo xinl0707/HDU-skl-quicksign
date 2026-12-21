@@ -147,11 +147,8 @@ class MainActivity : ComponentActivity() {
     private var updateOverlayLog: TextView? = null   // 弹窗内更新日志（Markdown 渲染）
     // 首次启动引导（免责声明 + 权限 + 进设置），同意一次后不再弹出
     private var guideOverlay: FrameLayout? = null
-    private var disclaimerCard: LinearLayout? = null
-    private var permCard: LinearLayout? = null
-    private var guideNextBtn: Button? = null
-    private var guidePermHint: TextView? = null
-    private var pendingRecordToast = false   // 引导期间拒绝麦克风：等引导结束后再补弹提示
+    private val guideLocation = androidx.compose.runtime.mutableStateOf(false)
+    private val guideMic = androidx.compose.runtime.mutableStateOf(false)
 
     // 签到码无效弹窗：3 秒未跳 detail 弹出（非 toast），后台继续检测 3 秒缓冲，缓冲内成功则切签到成功
     private var invalidOverlay: FrameLayout? = null
@@ -251,7 +248,7 @@ class MainActivity : ComponentActivity() {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             buildUi()
             // 首次启动：免责声明 + 权限引导（只弹一次；已同意过直接跳过）
-            if (!credStore.disclaimerAccepted()) {
+            if (!credStore.disclaimerAccepted() || credStore.pendingGuide() != null) {
                 showGuideOverlay()
             }
             setupWebView()
@@ -259,12 +256,12 @@ class MainActivity : ComponentActivity() {
             showSignPanel()
             // 首次引导（未同意免责声明）：暂不加载 WebView——等引导进设置页、用户保存后由 onResume 加载，
             // 避免后台加载与免责声明/权限流程互相干扰造成登录时机错乱
-            if (credStore.disclaimerAccepted()) {
+            if (credStore.disclaimerAccepted() && guideOverlay == null) {
                 webViewStarted = true
                 openAccount()
             }
             if (!credStore.hasCredentials()) {
-                statusText.text = "请在右上角「设置」中保存学号密码，将自动登录"
+                statusText.text = "可在网页直接登录，或在设置中保存账号"
             }
             // 开屏静默检查更新：不阻塞主流程，有更新在设置旁显示红色"更新"徽标，失败显示"检查失败"
             val ver = try { packageManager.getPackageInfo(packageName, 0).versionName ?: "?" } catch (e: Exception) { "?" }
@@ -296,6 +293,10 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         if (!ready) return
         isPaused = false
+        if (guideOverlay != null) {
+            if (credStore.disclaimerAccepted() && credStore.pendingGuide() == null) closeGuide()
+            else updateGuidePermState()
+        }
         if (::login.isInitialized) login.resume()
 
         // 界面风格在设置页被切换时，重建界面让新主题生效（WebView 会自动重跑登录流程）
@@ -1138,7 +1139,7 @@ class MainActivity : ComponentActivity() {
         } catch (e: Exception) {}
     }
 
-    /** 首次启动引导：免责声明（滚动到底才能同意，不同意自动退出）→ 权限（声明 + 授予按钮，拒绝可重试）→ 进入设置 */
+    /** 同意条款后进入分步引导，支持恢复上次未完成的步骤。 */
     private fun showGuideOverlay() {
         val ov = FrameLayout(this)
         ov.setBackgroundColor(0xF0000000.toInt())   // 全屏遮罩
@@ -1150,7 +1151,12 @@ class MainActivity : ComponentActivity() {
             background = roundedBg(CARD, 24)
             setPadding(dp(22), dp(20), dp(22), dp(18))
         }
-        disclaimerCard = dCard
+        ov.isClickable = true
+        if (credStore.disclaimerAccepted()) {
+            rootFrame.addView(ov)
+            showGuideSteps()
+            return
+        }
         dCard.addView(TextView(this).apply {
             text = "免责声明"
             textSize = 24f
@@ -1171,7 +1177,7 @@ class MainActivity : ComponentActivity() {
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
         ))
         dCard.addView(dScroll, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, dp(430)
+            LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
         ))
         val dBtnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         val disagreeBtn = button("不同意", LIGHT, 0xFFFA5151.toInt(), big = true, radius = 18)
@@ -1193,7 +1199,7 @@ class MainActivity : ComponentActivity() {
                     " | 设备:" + android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL +
                     " | 系统:Android " + android.os.Build.VERSION.RELEASE
             credStore.setDisclaimerAccepted(record)
-            showGuidePermStep()
+            showGuideSteps()
         }
         dBtnRow.addView(disagreeBtn, LinearLayout.LayoutParams(
             0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
@@ -1211,107 +1217,56 @@ class MainActivity : ComponentActivity() {
             agreeBtn.background = roundedBg(if (reached) ACCENT else LIGHT, 18)
             agreeBtn.setTextColor(if (reached) 0xFFFFFFFF.toInt() else SUB)
         }
-        ov.addView(dCard, FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT,
-            Gravity.CENTER
-        ).apply { leftMargin = dp(18); rightMargin = dp(18) })
-
-        // ---------- 第二步：权限卡片（同意后切换） ----------
-        val pCard = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = roundedBg(CARD, 24)
-            setPadding(dp(22), dp(20), dp(22), dp(18))
-            visibility = View.GONE
-        }
-        permCard = pCard
-        pCard.addView(TextView(this).apply {
-            text = "权限说明"
-            textSize = 24f
-            gravity = Gravity.CENTER
-            setTextColor(TEXT)
-            setTypeface(android.graphics.Typeface.DEFAULT_BOLD)
-        }, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        ))
-        pCard.addView(TextView(this).apply {
-            text = "可按需要授予以下权限：\n\n· 麦克风：语音识别签到码自动输入\n· 定位：签到功能需要精准定位\n\n权限仅用于核心功能，不会用于其他用途。"
-            textSize = 14f
-            setTextColor(TEXT)
-            setLineSpacing(dp(2).toFloat(), 1.25f)
-            setPadding(dp(0), dp(14), dp(0), dp(14))
-        }, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        ))
-        val grantBtn = button("授予权限", ACCENT, 0xFFFFFFFF.toInt(), big = true, radius = 18)
-        grantBtn.setOnClickListener {
-            // 弹系统授权弹窗；被拒绝/失败可再次点击重新激活
-            val need = mutableListOf<String>()
-            if (!hasRecordPermission()) need.add(Manifest.permission.RECORD_AUDIO)
-            if (!hasLocationPermission()) {
-                need.add(Manifest.permission.ACCESS_FINE_LOCATION)
-                need.add(Manifest.permission.ACCESS_COARSE_LOCATION)
-            }
-            if (need.isNotEmpty()) {
-                requestedLocation = true
-                permissionsLauncher.launch(need.toTypedArray())
-            } else updateGuidePermState()
-        }
-        pCard.addView(grantBtn, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        ))
-        guidePermHint = TextView(this).apply {
-            text = "权限未授予，请点击上方按钮激活系统弹窗"
-            textSize = 12f
-            gravity = Gravity.CENTER
-            setTextColor(SUB)
-            setPadding(dp(0), dp(10), dp(0), dp(2))
-        }
-        pCard.addView(guidePermHint, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        ))
-        guideNextBtn = button("下一步", LIGHT, TEXT, big = true, radius = 18)
-        guideNextBtn!!.isEnabled = false
-        guideNextBtn!!.setOnClickListener {
-            ov.visibility = View.GONE   // 关闭引导层
-            // 引导期间被拒绝的麦克风提示补弹（等首次界面结束后显示）
-            if (pendingRecordToast) {
-                pendingRecordToast = false
-                toastOnce("no-record", "未授予麦克风权限，语音签到不可用，可选手动输入")
-            }
-            startActivity(Intent(this, SettingsActivity::class.java).apply {
-                putExtra("first_run", true)   // 首次引导：设置页隐藏返回，只能点右上角保存
-            })   // 第三步：直接进入设置界面
-        }
-        pCard.addView(guideNextBtn, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { topMargin = dp(14) })
-        ov.addView(pCard, FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT,
-            Gravity.CENTER
-        ).apply { leftMargin = dp(18); rightMargin = dp(18) })
-
-        rootFrame.addView(ov, FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
-        ))
-        updateGuidePermState()
+        ov.addView(dCard, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER).apply {
+            setMargins(dp(18), dp(48), dp(18), dp(48))
+        })
+        rootFrame.addView(ov)
     }
 
-    /** 切换到权限引导步 */
-    private fun showGuidePermStep() {
-        disclaimerCard?.visibility = View.GONE
-        permCard?.visibility = View.VISIBLE
-        updateGuidePermState()
+    private fun closeGuide() {
+        guideOverlay?.let { rootFrame.removeView(it) }
+        guideOverlay = null
     }
 
-    /** 权限说明与实际授权状态保持一致 */
+    private fun showGuideSteps() {
+        val overlay = guideOverlay ?: return
+        overlay.removeAllViews()
+        updateGuidePermState()
+        overlay.addView(androidx.compose.ui.platform.ComposeView(this).apply {
+            setContent {
+                QuickSignTheme {
+                    Guide(
+                        initial = credStore.pendingGuide() ?: GuideStep.START,
+                        location = guideLocation.value, microphone = guideMic.value,
+                        requestLocation = {
+                            requestedLocation = true
+                            permissionsLauncher.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION,
+                                Manifest.permission.ACCESS_COARSE_LOCATION))
+                        },
+                        requestMic = { permissionsLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO)) },
+                        onStep = credStore::setGuide,
+                        setup = {
+                            startActivity(Intent(this@MainActivity, SettingsActivity::class.java)
+                                .putExtra("first_run", true))
+                        },
+                        done = {
+                            credStore.setGuide(null)
+                            closeGuide()
+                            showWebOnly()
+                            loginFlowPending = true
+                            webViewStarted = true
+                            openAccount()
+                            checkUpdateSilent()
+                        }
+                    )
+                }
+            }
+        })
+    }
+
     private fun updateGuidePermState() {
-        if (guideOverlay == null || guideOverlay?.visibility != View.VISIBLE) return
-        guideNextBtn?.isEnabled = true
-        guidePermHint?.text = when {
-            !hasLocationPermission() -> "可先进入设置。学校签到可能需要精确定位。"
-            !hasRecordPermission() -> "可以手动输入签到码，语音识别需要麦克风权限。"
-            else -> "权限已就绪，可以进入设置。"
-        }
+        guideLocation.value = hasLocationPermission()
+        guideMic.value = hasRecordPermission()
     }
 
     // ------------------------------------------------------------------ 内嵌启动层（开屏）
@@ -2764,15 +2719,12 @@ class MainActivity : ComponentActivity() {
             if (origin != null) cb.invoke(origin, ::webView.isInitialized && hasLocationPermission() &&
                 LoginSession.isSite(origin) && LoginSession.isSite(webView.url), false)
         }
-        if (Manifest.permission.RECORD_AUDIO in permissions && !hasRecordPermission()) {
-            // 引导界面期间不弹"未授权麦克风"toast（避免盖在首次引导上），记录等引导结束后补弹
-            if (guideOverlay?.visibility == View.VISIBLE) {
-                pendingRecordToast = true
-            } else {
-                toastOnce("no-record", "未授予麦克风权限，语音签到不可用，可选手动输入")
-            }
+        if (permissions.any { !it.value } && guideOverlay != null &&
+            (Manifest.permission.RECORD_AUDIO in permissions || !hasLocationPermission())) {
+            toast("未授权，可继续设置。稍后可在系统设置中开启权限。")
+        } else if (Manifest.permission.RECORD_AUDIO in permissions && !hasRecordPermission()) {
+            toastOnce("no-record", "未授予麦克风权限，可手动输入签到码")
         }
-        // 首次引导权限步：全部授予后启用"下一步"
         updateGuidePermState()
     }
 
