@@ -63,11 +63,18 @@ class CredentialStore(context: Context) {
     }
 
     fun save(username: String, password: String) {
-        prefs.edit()
+        val previous = this.username()
+        val edit = prefs.edit()
+        if (previous != null && previous != username) edit.putBoolean("resetSession", true)
+        edit.putLong("credentialRevision", credentialRevision() + 1)
             .putString("username", encrypt(username))
             .putString("password", encrypt(password))
             .apply()
     }
+
+    fun credentialRevision() = prefs.getLong("credentialRevision", 0L)
+    fun needsSessionReset() = prefs.getBoolean("resetSession", false)
+    fun setSessionReset(required: Boolean) = prefs.edit().putBoolean("resetSession", required).apply()
 
     fun username(): String? = prefs.getString("username", null)?.let { decrypt(it) }
     fun password(): String? = prefs.getString("password", null)?.let { decrypt(it) }

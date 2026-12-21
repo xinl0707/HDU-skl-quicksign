@@ -496,7 +496,6 @@ class SettingsActivity : ComponentActivity() {
         val accountBlock = block("账号与安全")
         accountBlock.addView(label("学号（数字杭电账号）", 13f, SUB))
         userInput = edit("请输入学号").apply { setText(credStore.username() ?: "") }
-        autoSave(userInput)
         accountBlock.addView(userInput, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dp(4) })
@@ -508,6 +507,7 @@ class SettingsActivity : ComponentActivity() {
             gravity = Gravity.CENTER_VERTICAL
         }
         passInput = edit("请输入密码", password = true).apply { setText(credStore.password() ?: "") }
+        autoSave(userInput)
         autoSave(passInput)
         passRow.addView(passInput, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         val eyeBtn = TextView(this).apply {
@@ -534,9 +534,21 @@ class SettingsActivity : ComponentActivity() {
         accountBlock.addView(passRow, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dp(4) })
-        accountBlock.addView(switchRow("自动登录", "下次打开自动登录数字杭电", credStore.autoLogin()) { credStore.setAutoLogin(it) },
+        accountBlock.addView(switchRow("自动登录", "会话过期时自动填写并提交一次，验证码需手动完成", credStore.autoLogin()) { credStore.setAutoLogin(it) },
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
                 .apply { topMargin = dp(6) })
+        if (!firstRun) {
+            accountBlock.addView(linkRow("重新登录", "清除本应用网页会话，保留已保存的账号和签到记录") {
+                android.app.AlertDialog.Builder(this)
+                    .setTitle("重新登录数字杭电？")
+                    .setMessage("将清除本应用 WebView 的 Cookie 和网页存储。下次打开签到页时重新认证。")
+                    .setNegativeButton("取消", null)
+                    .setPositiveButton("重新登录") { _, _ ->
+                        credStore.setSessionReset(true)
+                        finish()
+                    }.show()
+            })
+        }
         root.addView(accountBlock, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply { bottomMargin = dp(12) })
@@ -923,29 +935,53 @@ class SettingsActivity : ComponentActivity() {
 
     // ---------------------------------------------------------------- 保存逻辑
 
-    /** 自动保存防抖：输入/开关改动 500ms 后统一落盘（账号密码加密保存，避免逐字符触发 Keystore） */
-    private val credSaveRunnable = Runnable {
-        val u = userInput.text.toString().trim()
-        val p = passInput.text.toString()
-        if (u.isNotEmpty() && p.isNotEmpty()) {
-            credStore.save(u, p)
-        }
-        credStore.setMimoApiKey(mimoKeyInput.text.toString().trim())
-        credStore.setMimoBaseUrl(mimoUrlInput.text.toString().trim().ifEmpty { "https://api.xiaomimimo.com/v1" })
-        credStore.setMimoAsrModel(mimoAsrInput.text.toString().trim())
-    }
+    private var accountDirty = false
+    private var editingName = false
+    private var voiceDirty = false
+    private val credSaveRunnable = Runnable { saveChanges() }
 
-    private fun autoSaveAll() {
+    private fun saveChanges() {
         handler.removeCallbacks(credSaveRunnable)
-        handler.postDelayed(credSaveRunnable, 500)
+        if (accountDirty) {
+            val user = userInput.text.toString().trim()
+            val password = passInput.text.toString()
+            if (user.isNotEmpty() && password.isNotEmpty()) {
+                credStore.save(user, password)
+                accountDirty = false
+            }
+        }
+        if (voiceDirty) {
+            credStore.setMimoApiKey(mimoKeyInput.text.toString().trim())
+            credStore.setMimoBaseUrl(mimoUrlInput.text.toString().trim().ifEmpty { "https://api.xiaomimimo.com/v1" })
+            credStore.setMimoAsrModel(mimoAsrInput.text.toString().trim())
+            voiceDirty = false
+        }
     }
 
-    /** 给输入框挂自动保存（改动即存，无需点保存按钮） */
+    override fun onPause() {
+        // 快速返回也要保存，不能让 onDestroy 取消最后一次修改。
+        saveChanges()
+        super.onPause()
+    }
+
     private fun autoSave(view: EditText) {
         view.addTextChangedListener(object : android.text.TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
-            override fun afterTextChanged(s: android.text.Editable?) { autoSaveAll() }
+            override fun afterTextChanged(s: android.text.Editable?) {
+                if (view === userInput || view === passInput) {
+                    if (view === userInput && !editingName && passInput.text.isNotEmpty()) {
+                        passInput.text.clear()
+                        passInput.hint = "更换学号后请重新输入密码"
+                    }
+                    editingName = view === userInput
+                    accountDirty = true
+                } else {
+                    voiceDirty = true
+                }
+                handler.removeCallbacks(credSaveRunnable)
+                handler.postDelayed(credSaveRunnable, 500)
+            }
         })
     }
 
@@ -957,10 +993,7 @@ class SettingsActivity : ComponentActivity() {
             warn("无法保存", "学号和密码不能为空")
             return false
         }
-        credStore.save(u, p)
-        credStore.setMimoApiKey(mimoKeyInput.text.toString().trim())
-        credStore.setMimoBaseUrl(mimoUrlInput.text.toString().trim().ifEmpty { "https://api.xiaomimimo.com/v1" })
-        credStore.setMimoAsrModel(mimoAsrInput.text.toString().trim())
+        saveChanges()
         DebugLog.info("设置", "保存设置（自动登录=${credStore.autoLogin()}，自动监听=${credStore.autoListen()}）")
         snack("设置已保存")
         if (close) finish()

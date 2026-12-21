@@ -45,8 +45,6 @@ import android.widget.TextView
 import android.widget.Toast
 import org.json.JSONObject
 import org.json.JSONTokener
-import java.net.HttpURLConnection
-import java.net.URL
 
 /**
  * 上课啦快捷签到 App 主界面。
@@ -55,8 +53,6 @@ import java.net.URL
  * 核心能力：
  *  - 账号密码 Keystore 加密保存，自动登录（含验证码时暂停由用户手动完成）
  *  - 登录过期自动重登（轮询检测登录页，自动填表提交）
- *  - 按域名切换 User-Agent：进 SSO 统一认证（sso.hdu.edu.cn）用桌面 UA 显示电脑端登录，
- *    回签到站点恢复移动 UA
  *  - 语音识别 4 位签到码自动输入：MIMO 云端 ASR 转写 + 本地四步算法提取（不调用大模型）
  *  - 手动键盘全屏弹层兜底（打开时先收起网页自带键盘，不叠加遮挡）
  */
@@ -154,7 +150,7 @@ class MainActivity : Activity() {
     private var guideNextBtn: Button? = null
     private var guidePermHint: TextView? = null
     private var pendingRecordToast = false   // 引导期间拒绝麦克风：等引导结束后再补弹提示
-    private var restartedAfterLogin = false  // 认证成功后已 recreate 一次（避免路由错乱反复重启）
+
     // 签到码无效弹窗：3 秒未跳 detail 弹出（非 toast），后台继续检测 3 秒缓冲，缓冲内成功则切签到成功
     private var invalidOverlay: FrameLayout? = null
     private var invalidShown = false
@@ -186,27 +182,14 @@ class MainActivity : Activity() {
     private var lastSignNavAt = 0L        // 回切签到页路由节流
     private var signNavCount = 0          // 回切签到页连续次数（防站点路由拉回造成无限重载）
     private var lastSignNavResetAt = 0L
-    private var lastProbeOkAt = 0L        // 最近一次探测成功时间（登录记忆，防"明明登录了却跳统一认证"误报）
-    private var lastLoginPageSeenAt = 0L  // 登录页首次出现时间（超时判定 cookie 是否真失效）
-    private var wasOnLoginPage = false    // 页面曾停在登录页（自动登录流程中）；probe ok 时据此决定是否切回面板
     private var loginFlowPending = false  // 登录流程进行中（页面经过登录页）；probe ok 后消费并自动切回签到面板
     private var lastReloadAt = 0L
-    private var autoLoginCooldownUntil = 0L
-    private var ssoLoadCount = 0          // 连续 SSO 域页面加载计数（防重定向死循环）
-    private var autoLoginRetries = 0      // 自动登录提交重试次数（超限转手动）
-    private var ssoBlockSeconds = 0       // 连续停在 SSO 域的秒数（pollTick 轮询检测）
-    private var ssoBlockedUntil = 0L      // SSO 循环阻断冷却：期间不再自动跳转 SSO
-    private var autoLoginSubmitted = false // 登录页已自动提交过一次，避免反复提交干扰验证码
-    private var autoLoginSubmittedAt = 0L
-
     private var pendingGeoOrigin: String? = null
     private var pendingGeoCallback: GeolocationPermissions.Callback? = null
 
-    // 登录态探测：签到页不触发登录检查，App 原生层直接请求 /api/userinfo，
-    // 401 时取后端返回的 SSO 地址跳转（走桌面端登录）；200 视为已登录
-    private var loginOk = false
-    private var loginProbeCooldownUntil = 0L
-    private var probeFailCount = 0
+    private lateinit var login: LoginSession
+    private var pageGeneration = 0
+    private var documentReady = false
 
     private var mimoEngine: MiMoSpeechEngine? = null
     private var listening = false
@@ -246,10 +229,6 @@ class MainActivity : Activity() {
 
     private var lastToastKey = ""
     private var lastToastAt = 0L
-
-    // 默认移动 UA（SSO 按屏幕尺寸判端，手机视口返回手机版登录页；
-    // 手机版已有"用户名密码"选项卡，jsAutoLogin 已适配注入——全部域统一移动 UA）
-    private val defaultUA: String by lazy { WebSettings.getDefaultUserAgent(this) }
 
     // ------------------------------------------------------------------ 生命周期
 
@@ -331,7 +310,7 @@ class MainActivity : Activity() {
                 trace("loadUrl deferred: waiting for first-run guide + settings save")
             } else {
                 webViewStarted = true
-                webView.loadUrl(SignInjector.HOME_URL)
+                openAccount()
             }
             trace("after loadUrl")
             if (!credStore.hasCredentials()) {
@@ -372,9 +351,7 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         isPaused = false
-        // 从设置页/课表/考勤等界面返回后，立即允许自动登录与登录态探测
-        autoLoginCooldownUntil = 0
-        loginProbeCooldownUntil = 0
+        if (::login.isInitialized) login.resume()
         // 界面风格在设置页被切换时，重建界面让新主题生效（WebView 会自动重跑登录流程）
         val nowStyle = themeStyle()
         opLog("界面", "回到主界面（当前主题=$nowStyle，上次应用=$lastAppliedStyle）")
@@ -396,7 +373,9 @@ class MainActivity : Activity() {
         // 引导层仍可见时（含权限弹窗来回触发的 onResume）绝不允许提前加载
         if (!webViewStarted && credStore.disclaimerAccepted() && guideOverlay?.visibility != View.VISIBLE) {
             webViewStarted = true
-            webView.loadUrl(SignInjector.HOME_URL)
+            openAccount()
+        } else if (webViewStarted && credStore.needsSessionReset()) {
+            openAccount()
         }
         // 从设置页返回：重新读取课表缓存（设置页导入新课表后立即生效，无需重启 App）
         refreshScheduleFromStore()
@@ -454,6 +433,7 @@ class MainActivity : Activity() {
     override fun onPause() {
         super.onPause()
         isPaused = true
+        if (::login.isInitialized) login.pause()
         // 离开主界面（设置页/课表/考勤/后台）：立即停止全部监听，任何非键盘界面都不监听
         stopListeningQuiet()
         opLog("监听", "主界面切到后台/其他界面，已停止全部麦克风监听")
@@ -1568,9 +1548,7 @@ class MainActivity : Activity() {
         // 回到键盘面板时，后台网页自动跳回签到页（否则停留在课表/考勤等页面，面板一直显示加载中）。
         // 若正在 SSO 登录页则打断登录流程，不动
         val cur = webView.url ?: ""
-        val host = try { Uri.parse(cur).host?.lowercase() ?: "" } catch (e: Exception) { "" }
-        val isSso = host.contains("sso") || host.contains("cas")
-        if (!isSso && !cur.contains("#/sign/in")) {
+        if (webViewStarted && LoginSession.isSite(cur) && !cur.contains("#/sign/in")) {
             webView.loadUrl(SignInjector.HOME_URL)
         }
     }
@@ -1772,11 +1750,52 @@ class MainActivity : Activity() {
 
     // ------------------------------------------------------------------ WebView
 
+    private var resettingSession = false
+
+    private fun openAccount() {
+        if (resettingSession) return
+        if (!credStore.needsSessionReset()) {
+            webView.loadUrl(SignInjector.HOME_URL)
+            return
+        }
+        resettingSession = true
+        signReady = false
+        pendingPanelCode = ""
+        manualCode = ""
+        documentReady = false
+        pageGeneration++
+        login.reset()
+        statusText.text = "正在切换登录会话…"
+        webView.stopLoading()
+        webView.loadUrl("about:blank")
+        android.webkit.WebStorage.getInstance().deleteAllData()
+        android.webkit.CookieManager.getInstance().removeAllCookies {
+            if (isDestroyed || isFinishing) return@removeAllCookies
+            resettingSession = false
+            credStore.setSessionReset(false)
+            LoginSession.flush()
+            webView.clearHistory()
+            webView.loadUrl(SignInjector.HOME_URL)
+        }
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     private fun setupWebView() {
         val s = webView.settings
         s.javaScriptEnabled = true
         s.domStorageEnabled = true
+        android.webkit.CookieManager.getInstance().setAcceptCookie(true)
+        login = LoginSession(webView, credStore,
+            message = { statusText.text = it },
+            manual = { dismissSplash(); showWebOnly() },
+            authenticated = {
+                dismissSplash()
+                if (loginFlowPending && !prevSigned && !signResultShown) {
+                    loginFlowPending = false
+                    if (!signPanelShown) showSignPanel() else gotoSignPageIfNeeded()
+                } else if (signPanelShown) gotoSignPageIfNeeded()
+            }
+        )
         s.databaseEnabled = true
         s.setGeolocationEnabled(true)
         s.javaScriptCanOpenWindowsAutomatically = true
@@ -1800,30 +1819,14 @@ class MainActivity : Activity() {
         webView.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                 val url = request?.url?.toString() ?: return false
-                applyUAFor(url)
                 return handleUrl(url)
             }
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
-                if (url != null) applyUAFor(url)
-                // SSO 循环防护：连续加载 SSO 域页面（cas/sso 互相重定向）超过阈值 → 停止自动登录注入，
-                // 避免"明明登录过却卡在登录页无限跳转"
-                val host = try { Uri.parse(url ?: "").host?.lowercase() ?: "" } catch (e: Exception) { "" }
-                val isSsoHost = host.contains("sso") || host.contains("cas") ||
-                        host.contains("auth") || host.contains("passport")
-                if (isSsoHost) {
-                    ssoLoadCount++
-                    if (ssoLoadCount >= 6) {
-                        ssoLoadCount = 0
-                        autoLoginCooldownUntil = System.currentTimeMillis() + 120000 // 2 分钟不再自动提交
-                        autoLoginSubmitted = false
-                        try { webView.stopLoading() } catch (e: Exception) {}
-                        statusText.text = "登录异常（SSO 循环）：请点「查看网页」手动登录"
-                        DebugLog.append("SSO循环: 连续 6 次 SSO 页面加载，已停止自动登录")
-                    }
-                } else {
-                    ssoLoadCount = 0
-                }
+                pageGeneration++
+                documentReady = false
+                login.navigating(url)
+                if (LoginSession.isAuth(url)) loginFlowPending = true
                 signReady = false
                 // 新页面加载：标题回"加载中…"，四位横线与键盘未就绪，恢复加载动画
                 panelTitleText.text = "加载中"
@@ -1834,40 +1837,28 @@ class MainActivity : Activity() {
                 locLoadingBar?.visibility = View.GONE
                 filling = false
                 signPageFirstSeenAt = 0L
-                loginOk = false // 新页面重新探测登录态
-                autoLoginSubmitted = false
                 clearedOnceForPage = false
             }
 
-            override fun onPageFinished(view: WebView?, url: String?) {
-                // 注意：不注入桌面视口——统一认证页面在手机视口下表单完整（实测确认），
-                // 注入 width=1440 会让 Angular/Ionic 初始化卡在"跳转中"，表单无法渲染
-                startPolling()
-                // 登录检测提前：页面一加载完成就探测（不等签到页渲染），
-                // 让登录态在用户输码前确认，避免"签到成功后才探测回来"触发后续重载
-                maybeProbeLogin()
-                // Debug：抓取每个加载完成页面的 URL + 正文文本到调试日志，便于确认签到结果文案
-                debugDumpPage("page:" + (url ?: "").take(80))
+            override fun onPageCommitVisible(view: WebView, url: String) {
+                if (resettingSession || url != view.url || url == "about:blank") return
+                documentReady = true
+                if (pollRunning) login.check() else startPolling()
+            }
+
+            override fun onPageFinished(view: WebView, url: String) {
+                if (resettingSession || url != view.url || url == "about:blank") return
+                if (!documentReady) onPageCommitVisible(view, url)
+                debugDumpPage("page")
             }
         }
     }
 
-    /**
-     * 按域名切换 User-Agent：
-     * - SSO 统一认证域（sso.hdu.edu.cn 等）→ 桌面 UA，让服务端返回电脑端账号密码登录
-     * - 签到站点（*.hdu.edu.cn）→ 恢复移动 UA（站点是移动端应用）
-     */
-    private fun applyUAFor(url: String) {
-        // SSO 统一按屏幕尺寸判端（不是 UA）：手机视口 → 手机版登录页（有"用户名密码"选项卡，jsAutoLogin 已适配）。
-        // 全部域统一保持移动 UA，避免与手机视口不匹配导致 sso 服务端 302 踢回 cas 形成死循环。
-        webView.settings.userAgentString = defaultUA
-    }
-
     private fun handleUrl(url: String): Boolean {
         val host = Uri.parse(url).host ?: return false
-        val allowed = host.endsWith("hdu.edu.cn") ||
-                host.contains("alicdn.com") ||
-                host.contains("aliyuncs.com")
+        val allowed = listOf("hdu.edu.cn", "alicdn.com", "aliyuncs.com").any {
+            host == it || host.endsWith(".$it")
+        }
         if (allowed) return false
         if (url.startsWith("http")) {
             try {
@@ -1900,9 +1891,9 @@ class MainActivity : Activity() {
 
     /** Debug：抓取当前页面 URL + 标题 + 正文全文，写入日志与详细抓取记录（仅调试开关开启时）。用于确认签到成功/失败真实文案、设计覆盖界面 */
     private fun debugDumpPage(tag: String) {
-        if (!credStore.debugEnabled()) return
+        if (!credStore.debugEnabled() || !LoginSession.isSite(webView.url)) return
         evalJs(
-            "(function(){try{var t=document.title||'';return JSON.stringify({href:location.href,title:t,text:document.body.innerText})}catch(e){return 'err:'+e.message}})()"
+            "(function(){try{if(location.origin!=='https://skl.hdu.edu.cn')return null;var t=document.title||'';return JSON.stringify({href:location.origin+location.pathname+location.hash.split('?')[0],title:t,text:document.body.innerText})}catch(e){return 'err:'+e.message}})()"
         ) { res ->
             val raw = res ?: "null"
             var href: String
@@ -2005,33 +1996,20 @@ class MainActivity : Activity() {
 
     private fun pollTick() {
         if (!pollRunning) return
-        // 登录检测提前的兜底：每轮轮询尝试探测（有 5 秒冷却与 skl 域检查，不打扰界面）
-        maybeProbeLogin()
-        // SSO 循环硬拦截：HTTP 302 重定向链在 WebView 内部处理，onPageStarted 不会逐跳回调，
-        // 这里每秒轮询 WebView 当前 URL，连续停在 SSO 域（cas/sso/auth）超过阈值 → 判定循环 → 停止
-        val curUrl = webView.url ?: ""
-        val curHost = try { Uri.parse(curUrl).host?.lowercase() ?: "" } catch (e: Exception) { "" }
-        val curIsSso = curHost.contains("sso") || curHost.contains("cas") ||
-                curHost.contains("auth") || curHost.contains("passport")
-        if (curIsSso) {
-            ssoBlockSeconds++
-            if (ssoBlockSeconds >= 8) { // 连续约 8 秒未离开 SSO 域 = 重定向死循环
-                ssoBlockSeconds = 0
-                ssoBlockedUntil = System.currentTimeMillis() + 120000 // 2 分钟不再自动跳 SSO
-                autoLoginCooldownUntil = System.currentTimeMillis() + 120000
-                autoLoginSubmitted = false
-                try { webView.stopLoading() } catch (e: Exception) {}
-                statusText.text = "登录异常（SSO 循环）：请点「查看网页」手动登录"
-                DebugLog.append("SSO循环: 连续 8 秒停在 SSO 域，已停止自动登录，请手动登录")
-            }
-        } else {
-            ssoBlockSeconds = 0
+        if (!documentReady || isPaused) {
+            handler.postDelayed({ pollTick() }, POLL_INTERVAL)
+            return
         }
-        // 登录回跳后 skl 站点默认首页是课表(#/call/course)，且站点路由会把外部改的 hash 拉回课表：
+        val curUrl = webView.url ?: ""
+        login.check()
+        if (!LoginSession.isSite(curUrl)) {
+            handler.postDelayed({ pollTick() }, POLL_INTERVAL)
+            return
+        }
         // 签到面板显示时，非签到路由整页导航回签到页（SPA 从 #/sign/in 初始化，登录态在 cookie，稳定停留；
         // 节流 2 秒 + 10 秒内最多 3 次，防站点路由再次拉回造成无限重载；
         // 已签到成功(prevSigned)时不触发，避免冲掉签到完成状态）
-        if (signPanelShown && !prevSigned) {
+        if (login.verified && signPanelShown && !prevSigned) {
             val u = curUrl
             val onWrongRoute = u.contains("hdu.edu.cn") && u.contains("#/") && !u.contains("#/sign/")
             if (onWrongRoute) {
@@ -2068,7 +2046,12 @@ class MainActivity : Activity() {
                 appendLog("result watch: 缓冲 3s 结束仍无跳转 → 停止检测，维持无效弹窗")
             }
         }
+        val page = pageGeneration
         evalJs(SignInjector.JS_DETECT_STATE) { raw ->
+            if (page != pageGeneration || isPaused) {
+                handler.postDelayed({ pollTick() }, POLL_INTERVAL)
+                return@evalJs
+            }
             handleState(raw)
             flushPendingPanelInput()
             // 课表：每 60 秒匹配一次当前课程（本地数据，不重新拉取；无本地课表时首次会自动下载一次）
@@ -2082,8 +2065,6 @@ class MainActivity : Activity() {
 
     private fun handleState(raw: String?) {
         val st = try { JSONObject(raw ?: "") } catch (e: Exception) { null } ?: return
-        val hasPw = st.optBoolean("hasPw")
-        val captcha = st.optBoolean("captcha")
         val sign = st.optBoolean("sign")
         val sign2 = st.optBoolean("sign2")
         val loc = st.optBoolean("loc")
@@ -2095,7 +2076,6 @@ class MainActivity : Activity() {
             signed -> {
                 signReady = false
                 signPageFirstSeenAt = 0L
-                wasOnLoginPage = false
                 prevSigned = true
                 // 签到完成检测（URL 已跳 #/sign/in/detail）：
                 // 提交后 30 秒内且覆盖页未显示 → 判定本次签到成功，提取考勤数据弹覆盖页。
@@ -2105,63 +2085,8 @@ class MainActivity : Activity() {
                     onSignSucceeded()
                 }
             }
-            hasPw -> {
-                signReady = false
-                prevSigned = false
-                signPageFirstSeenAt = 0L
-                wasOnLoginPage = true
-                loginFlowPending = true   // 页面在登录页：登录流程进行中，完成后自动切回签到面板
-                if (lastLoginPageSeenAt == 0L) lastLoginPageSeenAt = System.currentTimeMillis()
-                if (!credStore.hasCredentials()) {
-                    // 没保存账号：必须切到网页让用户看到登录页
-                    showWebOnly()
-                    statusText.text = "登录页：请在右上角「设置」保存学号密码后自动登录"
-                } else if (captcha) {
-                    // 有验证码：切到网页手动完成登录（自动登录暂停）
-                    showWebOnly()
-                    statusText.text = "登录页：检测到验证码，请手动完成登录"
-                    tryAutoLogin(submit = false)
-                } else if (likelyLoggedIn()) {
-                    // 最近 30 分钟内登录成功过：页面经过登录页只是 CAS 校验链（cookie 有效，1-2 秒回跳），
-                    // 不重复注入避免打断回跳；若 15 秒仍停留登录页说明 cookie 已失效，重新填表并提示手动点击
-                    if (System.currentTimeMillis() - lastLoginPageSeenAt > 15000) {
-                        statusText.text = "登录页：已填账号密码，请手动点击登录"
-                        tryAutoLogin(submit = false)
-                        toastOnce("manual-login", "已自动填入账号密码，请手动点击登录按钮")
-                    } else {
-                        statusText.text = "登录校验中…（页面回跳中）"
-                    }
-                } else if (autoLoginSubmitted) {
-                    // 已自动提交过一次：给页面时间跳转；
-                    // 若超过 12 秒仍停留登录页，说明提交未生效，重置标志重新填表提交（最多 2 次，防死循环）
-                    if (System.currentTimeMillis() - autoLoginSubmittedAt > 12000) {
-                        autoLoginSubmitted = false
-                        if (autoLoginRetries >= 2) {
-                            autoLoginRetries = 0
-                            autoLoginCooldownUntil = System.currentTimeMillis() + 120000
-                            showWebOnly()
-                            statusText.text = "自动登录多次失败，请在网页中手动完成登录"
-                            DebugLog.append("自动登录: 提交 ${autoLoginRetries + 2} 次未生效，转手动")
-                        } else {
-                            autoLoginRetries++
-                            statusText.text = "登录页：重新自动登录中…"
-                            tryAutoLogin(submit = true)
-                        }
-                    } else {
-                        statusText.text = "登录页：已自动提交，等待页面处理…"
-                    }
-                } else {
-                    // 后台自动填账号密码（不自动点登录——学校认证页按钮点击不稳定，已放弃自动点击），
-                    // toast 提示用户手动点击登录按钮；点登录后回跳签到页，由 loginFlowPending 自动切回面板
-                    statusText.text = "登录页：已填账号密码，请手动点击登录"
-                    tryAutoLogin(submit = false)
-                    toastOnce("manual-login", "已自动填入账号密码，请手动点击登录按钮")
-                }
-            }
             sign || sign2 -> {
                 signReady = true
-                lastLoginPageSeenAt = 0L // 离开登录页：重置登录页停留计时
-                wasOnLoginPage = false   // 已回到签到页：登录流程结束
                 // 登录流程刚完成（页面从登录页回跳到签到页）：立即切回键盘面板，不等 probe（更快）
                 if (loginFlowPending && !prevSigned && !signResultShown) {
                     loginFlowPending = false
@@ -2188,7 +2113,7 @@ class MainActivity : Activity() {
                 // （原"签到完成"文字判断为历史残留，槽结构下无此状态，不再执行）
                 prevSigned = false
                 if (signPageFirstSeenAt == 0L) signPageFirstSeenAt = System.currentTimeMillis()
-                if (sign && !loc && loginOk) {
+                if (sign && !loc && login.verified) {
                     // 已登录但定位未拿到：等定位，必要时刷新（未登录时不刷新，避免反复加载）
                     val elapsed = System.currentTimeMillis() - signPageFirstSeenAt
                     // 定位中转圈显示在键盘位置（与加载动画同款大转圈），键盘与四位横线暂隐
@@ -2217,7 +2142,6 @@ class MainActivity : Activity() {
                 }
                 maybeAutoListen()
                 }
-                maybeProbeLogin()
             }
             else -> {
                 signReady = false
@@ -2237,189 +2161,14 @@ class MainActivity : Activity() {
                     // 显示当前页面地址（截断），便于定位卡在哪一步
                     val brief = try {
                         val u = Uri.parse(cur)
-                        (u.host ?: "") + (u.path ?: "") + (u.query?.take(12) ?: "")
+                        (u.host ?: "") + (u.path ?: "")
                     } catch (e: Exception) {
                         cur.takeLast(50)
                     }
                     statusText.text = "页面加载中…（$brief）"
                 }
-                maybeProbeLogin() // SSO 登录回跳 skl 后，在这里探测已登录并切回签到页
             }
         }
-    }
-
-    // ------------------------------------------------------------------ 自动登录
-
-    private fun tryAutoLogin(submit: Boolean = true) {
-        if (!credStore.hasCredentials() || !credStore.autoLogin()) return
-        if (submit && System.currentTimeMillis() < autoLoginCooldownUntil) return
-        val u = credStore.username() ?: return
-        val p = credStore.password() ?: return
-        evalJs(SignInjector.jsAutoLogin(u, p, submit)) { res ->
-            appendLog("autologin: $res")
-            when (res) {
-                "will-submit", "submitted", "form-submitted" -> {
-                    autoLoginCooldownUntil = System.currentTimeMillis() + 10000
-                    autoLoginSubmitted = true
-                    autoLoginSubmittedAt = System.currentTimeMillis()
-                    statusText.text = "登录页：已自动提交登录…"
-                }
-                "no-uname" -> {
-                    // 账号框还没渲染出来：不设冷却，等下一轮轮询重试
-                    appendLog("autologin: no-uname, retrying")
-                }
-                "filled-only" -> statusText.text = "登录页：已填账号密码，等待页面处理…"
-                else -> { /* no-login-page 等无需处理 */ }
-            }
-        }
-    }
-
-    // ------------------------------------------------------------------ 登录态探测（签到页不主动跳 SSO，App 原生层代为探测）
-
-    /**
-     * 仅在签到站点（skl.hdu.edu.cn）触发登录探测（SSO 域不探测，避免循环跳转）。
-     * App 原生层直接请求 /api/userinfo，绕开 WebView 内 fetch 的不确定性：
-     * - 401：后端返回 data.url（CAS → SSO 登录地址），loadUrl 跳转（自动切桌面 UA）
-     * - 200：已登录，停止探测，必要时跳回签到页
-     */
-    /** 登录记忆：最近 30 分钟内探测成功过 → 认为已登录（页面经过登录页只是 CAS 校验链，不重复注入） */
-    private fun likelyLoggedIn(): Boolean {
-        return lastProbeOkAt > 0 && System.currentTimeMillis() - lastProbeOkAt < 30 * 60 * 1000
-    }
-
-    private fun maybeProbeLogin() {
-        if (loginOk) return
-        val now = System.currentTimeMillis()
-        if (now < loginProbeCooldownUntil) return
-        val host = webView.url?.let { Uri.parse(it).host } ?: return
-        if (!host.endsWith("skl.hdu.edu.cn")) return // 只在签到站点探测
-        loginProbeCooldownUntil = now + 5000
-        // 后台探测：不覆盖界面状态文字（用户输码/签到不受打扰）
-        appendLog("probe login (host=$host)")
-        // 先取 WebView 里可能存在的 sessionId（同步 JS）
-        evalJs("localStorage.getItem('sessionId') || ''") { tokenRaw ->
-            var token = ""
-            if (tokenRaw != null) {
-                token = try {
-                    (JSONTokener(tokenRaw).nextValue() as? String) ?: ""
-                } catch (e: Exception) {
-                    tokenRaw.trim().trim('"')
-                }
-            }
-            probeLoginHttp(token)
-        }
-    }
-
-    private fun probeLoginHttp(token: String) {
-        Thread {
-            var result = "err"
-            try {
-                val url = "https://skl.hdu.edu.cn/api/userinfo?type=&index=&t=" + System.currentTimeMillis()
-                val conn = URL(url).openConnection() as HttpURLConnection
-                conn.requestMethod = "GET"
-                conn.connectTimeout = 10000
-                conn.readTimeout = 10000
-                if (token.isNotEmpty()) conn.setRequestProperty("X-Auth-Token", token)
-                // 关键：探测请求必须携带 WebView 的 Cookie。
-                // 登录态实际由 Cookie 维持（SSO 302 回跳时 Set-Cookie），localStorage.sessionId 可能为空/过期，
-                // 只带 token 会在"网页已登录但 sessionId 丢失"时误判 401，反复跳 SSO 卡死。
-                val cookies = try {
-                    android.webkit.CookieManager.getInstance().getCookie("https://skl.hdu.edu.cn") ?: ""
-                } catch (e: Exception) { "" }
-                if (cookies.isNotEmpty()) conn.setRequestProperty("Cookie", cookies)
-                val code = conn.responseCode
-                val body = if (code in 200..299) {
-                    conn.inputStream?.bufferedReader(Charsets.UTF_8)?.readText() ?: ""
-                } else {
-                    conn.errorStream?.bufferedReader(Charsets.UTF_8)?.readText() ?: ""
-                }
-                conn.disconnect()
-                result = when {
-                    code == 200 -> "ok"
-                    code == 401 -> {
-                        val loginUrl = try {
-                            JSONObject(body).optString("url", "")
-                        } catch (e: Exception) {
-                            ""
-                        }
-                        if (loginUrl.isNotBlank()) "url:$loginUrl" else "401-no-url"
-                    }
-                    else -> "code:$code"
-                }
-            } catch (e: Exception) {
-                result = "err:" + (e.message ?: "网络错误")
-            }
-            val r = result
-            handler.post {
-                when {
-                    r == "ok" -> {
-                        loginOk = true
-                        lastProbeOkAt = System.currentTimeMillis()
-                        probeFailCount = 0
-                        autoLoginRetries = 0      // 登录成功：重置自动登录重试计数
-                        ssoLoadCount = 0         // 登录成功：重置 SSO 循环计数
-                        ssoBlockSeconds = 0      // 登录成功：重置 SSO 循环轮询计数
-                        dismissSplash()          // 已登录：启动层提前淡出
-                        appendLog("probe ok")
-                        // SSO 桌面端登录已回跳，恢复签到站点的移动 UA
-                        applyUAFor(SignInjector.HOME_URL)
-                        statusText.text = "签到就绪（已登录）"
-                        // 仅当页面刚走完登录流程时切回键盘面板（自动提交或手动点击登录后回跳签到页）；
-                        // 用户主动看网页（如提交后看签到结果）时保持网页不切换
-                        if (wasOnLoginPage || loginFlowPending) {
-                            wasOnLoginPage = false
-                            loginFlowPending = false
-                            if (!prevSigned && !signResultShown) {
-                                showSignPanel()
-                            }
-                        }
-                        // 认证成功：本次刚自动提交登录且页面不在签到页 → 等 1 秒重建 Activity（不退出进程），
-                        // cookie 已有效，重建后直接稳定回签到页，避开认证回跳造成的路由错乱
-                        val curAfterLogin = webView.url ?: ""
-                        if (autoLoginSubmitted && !curAfterLogin.contains("#/sign/") && !restartedAfterLogin) {
-                            restartedAfterLogin = true
-                            handler.postDelayed({ recreate() }, 1000)
-                        }
-                        gotoSignPageIfNeeded()
-                    }
-                    r.startsWith("url:") -> {
-                        probeFailCount = 0
-                        val loginUrl = r.removePrefix("url:")
-                        appendLog("probe url: $loginUrl")
-                        if (signReady) {
-                            // 页面已渲染签到页 = 登录态有效（未登录不可能看到签到内容）；
-                            // probe 401 是探测接口误报（header/cookie 不全或瞬时失败），不跳 SSO
-                            loginOk = true
-                            appendLog("probe 401 但页面已就绪，视为已登录")
-                            statusText.text = "签到就绪（已登录）"
-                        } else if (System.currentTimeMillis() < ssoBlockedUntil) {
-                            // SSO 循环冷却期内：不再自动跳 SSO，引导手动登录（避免死循环）
-                            statusText.text = "登录状态异常，请点「查看网页」手动完成登录"
-                            showWebOnly()
-                        } else {
-                            // 不立即跳 SSO：cookie 有效时页面会自行完成 CAS 校验回跳（1-2 秒）；
-                            // 等 8 秒页面仍未渲染签到页（真未登录/校验失败）才主动导航登录页
-                            statusText.text = "正在验证登录…"
-                            val probeAt = System.currentTimeMillis()
-                            handler.postDelayed({
-                                if (!signReady && !loginOk &&
-                                        System.currentTimeMillis() - probeAt >= 7000) {
-                                    applyUAFor(loginUrl)
-                                    webView.loadUrl(loginUrl)
-                                }
-                            }, 8000)
-                        }
-                    }
-                    else -> {
-                        probeFailCount++
-                        appendLog("probe $r")
-                        if (probeFailCount >= 3) {
-                            statusText.text = "登录状态检测失败，请到「账号设置」核对账号后重试"
-                        }
-                    }
-                }
-            }
-        }.start()
     }
 
     /** 已登录但不在签到页时，导航回签到页；已签到成功（prevSigned）则绝不重载，避免冲掉完成状态 */
@@ -2429,8 +2178,7 @@ class MainActivity : Activity() {
         // 已登录但不在签到页（含认证回跳后 URL 无 #/ 片段或停在课表/根路由）→ 整页导航回签到页；
         // 只在 probe ok（登录成功、页面加载完成）时调用，不会循环
         val u = webView.url ?: ""
-        val host = try { Uri.parse(u).host?.lowercase() ?: "" } catch (e: Exception) { "" }
-        if (host.endsWith("skl.hdu.edu.cn") && !u.contains("#/sign/")) {
+        if (LoginSession.isSite(u) && !u.contains("#/sign/")) {
             webView.loadUrl(SignInjector.HOME_URL)
         }
     }
@@ -2740,9 +2488,7 @@ class MainActivity : Activity() {
         // 无条件整页导航回签到页（不依赖 URL 判断——前端 SPA 可能 hash 已变但视图未切，卡在 detail 导致面板一直加载）。
         // 正在 SSO 登录页则打断登录流程，不动。
         val u = webView.url ?: ""
-        val host = try { Uri.parse(u).host?.lowercase() ?: "" } catch (e: Exception) { "" }
-        val isSso = host.contains("sso") || host.contains("cas")
-        if (!isSso) {
+        if (!LoginSession.isAuth(u)) {
             webView.loadUrl(SignInjector.HOME_URL)
         }
     }
