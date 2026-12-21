@@ -1,8 +1,10 @@
 plugins {
+    id("org.jetbrains.kotlin.plugin.compose")
     id("com.android.application")
 }
 
 android {
+    buildFeatures { compose = true }
     namespace = "dev.xinl0707.quicksign"
     compileSdk = 37
 
@@ -29,5 +31,7 @@ android {
 }
 
 dependencies {
-    // 零第三方依赖：WebView / 语音识别 / Keystore 加密均为系统能力
+    implementation("androidx.activity:activity-compose:1.12.4")
+    implementation("androidx.compose.foundation:foundation:1.10.3")
+    implementation("top.yukonga.miuix.kmp:miuix:0.8.8")
 }

@@ -77,19 +77,26 @@ class SignRecordStore(context: Context) : SQLiteOpenHelper(context, "sign_record
         return id
     }
 
-    /** 按提交时间倒序取记录（最新在上） */
-    fun list(limit: Int = 200, offset: Int = 0): List<SignRecord> {
-        val out = mutableListOf<SignRecord>()
-        val db = readableDatabase
-        db.query(
-            "records", null, null, null, null, null, "ts_submit DESC",
-            "$offset, $limit"
+    internal fun summaries(): List<RecordSummary> {
+        val columns = arrayOf(
+            "id", "status", "course_name", "course_start", "course_end",
+            "code", "method", "ts_result", "stats_text"
+        )
+        return readableDatabase.query(
+            "records", columns, null, null, null, null,
+            "ts_submit DESC, id DESC", SignRecord.STATUS_MAX.toString()
         ).use { c ->
-            while (c.moveToNext()) {
-                out.add(recordFrom(c))
+            buildList {
+                while (c.moveToNext()) {
+                    add(RecordSummary(
+                        id = c.getLong(0), status = c.getInt(1), courseName = c.getString(2),
+                        courseStart = c.getLong(3), courseEnd = c.getLong(4),
+                        code = c.getString(5), method = c.getString(6),
+                        tsResult = c.getLong(7), statsText = c.getString(8)
+                    ))
+                }
             }
         }
-        return out
     }
 
     fun get(id: Long): SignRecord? {

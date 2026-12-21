@@ -69,13 +69,7 @@ class MainActivity : Activity() {
     }
 
     // 深色模式跟随系统；配色按「界面风格 × 深浅」从 ThemePalette 取（延迟初始化，属性初始化时机早于系统资源绑定）
-    private val isNight: Boolean by lazy {
-        (resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
-                android.content.res.Configuration.UI_MODE_NIGHT_YES
-    }
-    private fun themeStyle(): String =
-        getSharedPreferences("settings", MODE_PRIVATE)
-            .getString(ThemePalette.KEY_STYLE, ThemePalette.STYLE_DEFAULT) ?: ThemePalette.STYLE_DEFAULT
+    private val isNight by lazy { systemNightMode() }
 
     // 当前已应用的主题风格（onResume 对比设置值，变化则 recreate）
     private var lastAppliedStyle: String = ThemePalette.STYLE_DEFAULT

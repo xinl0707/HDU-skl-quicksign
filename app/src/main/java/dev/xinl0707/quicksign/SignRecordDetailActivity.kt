@@ -26,13 +26,7 @@ class SignRecordDetailActivity : Activity() {
 
     private lateinit var recordStore: SignRecordStore
 
-    private val isNight: Boolean by lazy {
-        (resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
-                android.content.res.Configuration.UI_MODE_NIGHT_YES
-    }
-    private fun themeStyle(): String =
-        getSharedPreferences("settings", MODE_PRIVATE)
-            .getString(ThemePalette.KEY_STYLE, ThemePalette.STYLE_DEFAULT) ?: ThemePalette.STYLE_DEFAULT
+    private val isNight by lazy { systemNightMode() }
 
     private val palette: ThemePalette.Palette by lazy { ThemePalette.palette(themeStyle(), isNight) }
     private val ACCENT: Int get() = palette.accent

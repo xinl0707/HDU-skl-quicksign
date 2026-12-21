@@ -62,11 +62,10 @@ class CredentialStore(context: Context) {
         }
     }
 
-    fun save(username: String, password: String, autoLogin: Boolean) {
+    fun save(username: String, password: String) {
         prefs.edit()
             .putString("username", encrypt(username))
             .putString("password", encrypt(password))
-            .putBoolean("autoLogin", autoLogin)
             .apply()
     }
 
@@ -74,6 +73,7 @@ class CredentialStore(context: Context) {
     fun password(): String? = prefs.getString("password", null)?.let { decrypt(it) }
     fun hasCredentials(): Boolean = !username().isNullOrEmpty() && !password().isNullOrEmpty()
     fun autoLogin(): Boolean = prefs.getBoolean("autoLogin", true)
+    fun setAutoLogin(enabled: Boolean) = prefs.edit().putBoolean("autoLogin", enabled).apply()
 
     fun clear() {
         prefs.edit().remove("username").remove("password").apply()

@@ -1,5 +1,7 @@
 package dev.xinl0707.quicksign
 
+import androidx.activity.ComponentActivity
+import androidx.activity.addCallback
 import android.app.Activity
 import android.content.Intent
 import android.net.Uri
@@ -30,7 +32,7 @@ import android.widget.TextView
  * 交互约定：Switch 替代 CheckBox、底部浮层替代 Toast、居中警示卡处理失败、
  * 自绘弹层替代系统 AlertDialog、主题卡/开关带轻震动反馈、高级配置默认折叠。
  */
-class SettingsActivity : Activity() {
+class SettingsActivity : ComponentActivity() {
 
     private var firstRun = false   // 首次引导模式：隐藏返回按钮、拦截系统返回键，只能点右上角保存离开
     private lateinit var credStore: CredentialStore
@@ -48,13 +50,7 @@ class SettingsActivity : Activity() {
     private var icsPickRequested = false   // 防止系统文件选择器返回时 activity 已重建导致重复读取
 
     // 深色模式跟随系统；配色按「界面风格 × 深浅」从 ThemePalette 取
-    private val isNight: Boolean by lazy {
-        (resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
-                android.content.res.Configuration.UI_MODE_NIGHT_YES
-    }
-    private fun themeStyle(): String =
-        getSharedPreferences("settings", MODE_PRIVATE)
-            .getString(ThemePalette.KEY_STYLE, ThemePalette.STYLE_DEFAULT) ?: ThemePalette.STYLE_DEFAULT
+    private val isNight by lazy { systemNightMode() }
 
     private val palette: ThemePalette.Palette by lazy { ThemePalette.palette(themeStyle(), isNight) }
     private val ACCENT: Int get() = palette.accent
@@ -64,7 +60,6 @@ class SettingsActivity : Activity() {
     private val SUB: Int get() = palette.sub
     private val LIGHT: Int get() = palette.light
     private val HINT: Int by lazy { if (isNight) 0xFF6B7078.toInt() else 0xFF9AA0A8.toInt() }
-    private val TRACK_OFF: Int by lazy { if (isNight) 0xFF4A4E55.toInt() else 0xFFD4D7DC.toInt() }
     private val LOG_INFO: Int by lazy { if (isNight) 0xFF9FB4D0.toInt() else 0xFF4A6FA5.toInt() }
     private val LOG_WARN: Int by lazy { if (isNight) 0xFFE2B93B.toInt() else 0xFFB7791F.toInt() }
     private val LOG_ERR: Int by lazy { if (isNight) 0xFFF2555A.toInt() else 0xFFD93025.toInt() }
@@ -136,9 +131,8 @@ class SettingsActivity : Activity() {
         super.onCreate(savedInstanceState)
         credStore = CredentialStore(this)
         buildUi()
-        // Android 13+ 手势返回/预测性返回不走 onBackPressed：首次引导模式下手势返回也要禁用
-        if (firstRun && Build.VERSION.SDK_INT >= 33) {
-            onBackInvokedDispatcher.registerOnBackInvokedCallback(0) {
+        if (firstRun) {
+            onBackPressedDispatcher.addCallback(this) {
                 snack("请点击右上角「保存」完成设置")
             }
         }
@@ -223,46 +217,6 @@ class SettingsActivity : Activity() {
                 v.background = bg
             }
         }
-
-    /** 自绘 Switch（iOS 风格）：44×26 胶囊 + 22 滑块，点击切换 + 180ms 动画 + 轻震动 */
-    private fun switchView(initial: Boolean, onChange: (Boolean) -> Unit): FrameLayout {
-        var state = initial
-        val track = FrameLayout(this).apply {
-            background = roundedBg(if (state) ACCENT else TRACK_OFF, 100)
-            setPadding(dp(2), dp(2), dp(2), dp(2))
-            isClickable = true
-        }
-        val knob = View(this).apply {
-            background = roundedBg(0xFFFFFFFF.toInt(), 100)
-            elevation = dp(1).toFloat()
-        }
-        track.addView(knob, FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER_VERTICAL or Gravity.START))
-        track.setOnClickListener {
-            state = !state
-            vibrate()
-            track.background = roundedBg(if (state) ACCENT else TRACK_OFF, 100)
-            val targetX = if (state) track.width - knob.width - dp(4) else 0f
-            knob.animate().translationX(targetX.toFloat()).setDuration(180)
-                .setInterpolator(DecelerateInterpolator()).start()
-            onChange(state)
-        }
-        return track
-    }
-
-    /** 开关行：左标题（+可选副文案），右 Switch */
-    private fun switchRow(label: String, sub: String? = null, initial: Boolean, onChange: (Boolean) -> Unit): LinearLayout {
-        val row = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(4), dp(6), dp(2), dp(6))
-        }
-        val textCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        textCol.addView(label(label, 15f, TEXT))
-        if (sub != null) textCol.addView(label(sub, 12f, SUB))
-        row.addView(textCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        row.addView(switchView(initial, onChange))
-        return row
-    }
 
     /** 分块卡片容器（圆角背景 + 内边距，视觉分组；标题行带主题色条） */
     private fun block(title: String): LinearLayout = LinearLayout(this).apply {
@@ -580,7 +534,7 @@ class SettingsActivity : Activity() {
         accountBlock.addView(passRow, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dp(4) })
-        accountBlock.addView(switchRow("自动登录", "下次打开自动登录数字杭电", credStore.autoLogin()) { _ -> autoSaveAll() },
+        accountBlock.addView(switchRow("自动登录", "下次打开自动登录数字杭电", credStore.autoLogin()) { credStore.setAutoLogin(it) },
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
                 .apply { topMargin = dp(6) })
         root.addView(accountBlock, LinearLayout.LayoutParams(
@@ -974,13 +928,11 @@ class SettingsActivity : Activity() {
         val u = userInput.text.toString().trim()
         val p = passInput.text.toString()
         if (u.isNotEmpty() && p.isNotEmpty()) {
-            credStore.save(u, p, credStore.autoLogin())
+            credStore.save(u, p)
         }
         credStore.setMimoApiKey(mimoKeyInput.text.toString().trim())
         credStore.setMimoBaseUrl(mimoUrlInput.text.toString().trim().ifEmpty { "https://api.xiaomimimo.com/v1" })
         credStore.setMimoAsrModel(mimoAsrInput.text.toString().trim())
-        credStore.setAutoListen(credStore.autoListen())
-        credStore.setShowSpeechInfo(credStore.showSpeechInfo())
     }
 
     private fun autoSaveAll() {
@@ -1005,12 +957,10 @@ class SettingsActivity : Activity() {
             warn("无法保存", "学号和密码不能为空")
             return false
         }
-        credStore.save(u, p, credStore.autoLogin())
+        credStore.save(u, p)
         credStore.setMimoApiKey(mimoKeyInput.text.toString().trim())
         credStore.setMimoBaseUrl(mimoUrlInput.text.toString().trim().ifEmpty { "https://api.xiaomimimo.com/v1" })
         credStore.setMimoAsrModel(mimoAsrInput.text.toString().trim())
-        credStore.setAutoListen(credStore.autoListen())
-        credStore.setShowSpeechInfo(credStore.showSpeechInfo())
         DebugLog.info("设置", "保存设置（自动登录=${credStore.autoLogin()}，自动监听=${credStore.autoListen()}）")
         snack("设置已保存")
         if (close) finish()
@@ -1125,16 +1075,6 @@ class SettingsActivity : Activity() {
             snack(if (savedPath.isNotEmpty()) "已保存：$savedPath" else "已调起分享")
         } catch (e: Exception) {
             snack("导出失败：${e.message}")
-        }
-    }
-
-    /** 首次引导模式下拦截系统返回键：只能通过右上角「保存」离开设置页 */
-    @Deprecated("Deprecated in Java")
-    override fun onBackPressed() {
-        if (firstRun) {
-            snack("请点击右上角「保存」完成设置")
-        } else {
-            super.onBackPressed()
         }
     }
 }

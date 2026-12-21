@@ -2,7 +2,7 @@
 
 杭电「上课啦」课堂签到（skl.hdu.edu.cn）安卓助手：自动登录 + 4 位签到码快速输入，把 15 秒签到窗口里的时间省下来——听老师报码、输码、过验证，交给本 App 完成重复操作。
 
-> 纯 Kotlin 原生实现，零第三方依赖。仅用于个人正常到课签到，请确保本人在场。
+> Kotlin 原生实现，界面采用 Android View 与 Miuix Compose 混合架构。仅用于个人正常到课签到，请确保本人在场。
 > 详细条款见 [免责声明](#免责声明)，安装使用即视为同意。
 
 ## 功能特性
@@ -49,7 +49,7 @@ gradlew.bat assembleRelease --no-daemon
 
 APK 输出：`app\build\outputs\apk\release\app-release.apk`
 
-要求：Android SDK（compileSdk 37 / minSdk 26），工程路径不能含中文（AGP 限制）。零第三方依赖，无需配置额外仓库。
+要求：Android SDK（compileSdk 37 / minSdk 26），工程路径不能含中文（AGP 限制）。通过 Google Maven 和 Maven Central 获取 AndroidX 和 Miuix，无需配置额外仓库。
 
 ## 目录结构
 

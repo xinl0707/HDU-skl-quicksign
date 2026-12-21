@@ -43,3 +43,17 @@ data class SignRecord(
         const val STATUS_MAX = 1000   // 本地留存上限：超出清理最旧（连带截图）
     }
 }
+
+
+/** 列表只读取展示字段，不加载语音转写、截图路径或备注。 */
+internal data class RecordSummary(
+    val id: Long,
+    val status: Int,
+    val courseName: String,
+    val courseStart: Long,
+    val courseEnd: Long,
+    val code: String,
+    val method: String,
+    val tsResult: Long,
+    val statsText: String
+)
