@@ -114,6 +114,7 @@ class SignRecordDetailActivity : androidx.activity.ComponentActivity() {
         // ========== 状态横幅 ==========
         val (statusColor, statusText, statusHint) = when (rec.status) {
             SignRecord.STATUS_SUCCESS -> Triple(ACCENT, "签到成功", "网页已确认本次签到完成")
+            SignRecord.STATUS_REJECTED -> Triple(0xFFE5484D.toInt(), "签到失败", "学校页面明确提示本次签到未成功")
             SignRecord.STATUS_INVALID -> Triple(0xFFE5484D.toInt(), "未收到签到确认", "可能是网络延迟或签到码错误，请以学校考勤记录为准")
             else -> Triple(0xFFE59F0B.toInt(), "自动输入失败", "自动填入未获网页确认，请手动输入")
         }

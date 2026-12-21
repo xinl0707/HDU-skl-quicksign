@@ -69,7 +69,7 @@ internal fun Activity.notice(message: String) {
 internal fun ComponentActivity.sheet(
     title: String, body: CharSequence = "", choices: List<Pair<String, () -> Unit>> = emptyList(),
     primary: String? = null, cancel: String? = "取消", destructive: Boolean = false,
-    onCancel: () -> Unit = {}, action: () -> Unit = {}
+    attention: Boolean = false, onCancel: () -> Unit = {}, action: () -> Unit = {}
 ): Dialog? {
     if (isDestroyed || isFinishing) return null
     val p = ThemePalette.palette(themeStyle(), systemNightMode())
@@ -84,6 +84,25 @@ internal fun ComponentActivity.sheet(
         textSize = size
         setTextColor(tint)
         setLineSpacing(px(3).toFloat(), 1f)
+    }
+    if (attention) {
+        val badge = line("!", 24f, p.danger).apply {
+            gravity = Gravity.CENTER
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            setTypeface(Typeface.DEFAULT_BOLD)
+            background = shape(androidx.core.graphics.ColorUtils.setAlphaComponent(p.danger, 32), 24)
+            alpha = 0f
+            scaleX = .72f
+            scaleY = .72f
+        }
+        panel.addView(badge, LinearLayout.LayoutParams(px(46), px(46)).apply {
+            leftMargin = px(4)
+            bottomMargin = px(10)
+        })
+        badge.post {
+            badge.animate().alpha(1f).scaleX(1f).scaleY(1f).setInterpolator(easeOut)
+                .setStartDelay(80).setDuration(225).start()
+        }
     }
     panel.addView(line(title, 21f, p.text).apply {
         setTypeface(Typeface.DEFAULT_BOLD)

@@ -109,6 +109,7 @@ private fun RecordCard(record: RecordSummary, open: () -> Unit, delete: () -> Un
     val success = record.status == SignRecord.STATUS_SUCCESS
     val status = when (record.status) {
         SignRecord.STATUS_SUCCESS -> "签到成功"
+        SignRecord.STATUS_REJECTED -> "签到失败"
         SignRecord.STATUS_INVALID -> "未收到确认"
         else -> "输入失败"
     }

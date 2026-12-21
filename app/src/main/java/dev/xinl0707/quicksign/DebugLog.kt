@@ -59,6 +59,7 @@ object DebugLog {
         val events = if (start == null) emptyList() else snapshot(start, end)
         val outcome = when (record.status) {
             SignRecord.STATUS_SUCCESS -> "签到成功"
+            SignRecord.STATUS_REJECTED -> "签到失败"
             SignRecord.STATUS_INVALID -> "未收到签到确认"
             else -> "网页未确认输入"
         }

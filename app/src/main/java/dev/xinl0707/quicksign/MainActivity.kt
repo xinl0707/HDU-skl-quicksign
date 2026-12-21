@@ -1,8 +1,6 @@
 package dev.xinl0707.quicksign
 
-import android.animation.AnimatorSet
-import android.animation.ObjectAnimator
-import android.animation.PropertyValuesHolder
+import androidx.core.view.doOnPreDraw
 import android.animation.ValueAnimator
 import android.Manifest
 import android.annotation.SuppressLint
@@ -32,7 +30,6 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.Window
 import android.view.WindowManager
-import android.view.animation.OvershootInterpolator
 import android.webkit.GeolocationPermissions
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -125,7 +122,15 @@ class MainActivity : ComponentActivity() {
     // 大数字提示浮层（输码成功弹窗，非 toast）
     private lateinit var rootFrame: FrameLayout
     private lateinit var bigOverlay: FrameLayout
+    private lateinit var bigCard: LinearLayout
     private lateinit var bigCodeText: TextView
+    private lateinit var submitHint: TextView
+    private lateinit var celebration: SignCelebration
+    private lateinit var successBadge: View
+    private lateinit var successCard: LinearLayout
+    private var slowNotice = false
+    private var previewActive = false
+    private lateinit var successTitle: TextView
     private var bigOverlayShown = false
 
     // 仅在学校详情页明确确认后展示成功结果。
@@ -137,7 +142,7 @@ class MainActivity : ComponentActivity() {
     private var resultLoadingBar: ProgressBar? = null    // 考勤加载指示（加载中转圈）
     private var signResultShown = false     // 覆盖页显示中
     private var submission: SignAttempt? = null
-    private var resultWaiting = false       // 输码后结果判定中：键盘位显示大大大转圈过渡，键盘/横线隐藏
+    private var resultWaiting = false       // 网页已接收输入，等待学校确认
     // 版本更新检测：开屏静默检查 GitHub Releases，有更新在设置按钮旁显示红色"更新"徽标
     private var updateBadge: TextView? = null    // 设置旁的更新提示徽标
     private var updateInfo: UpdateInfo? = null   // 检测到的新版本信息
@@ -226,6 +231,7 @@ class MainActivity : ComponentActivity() {
         onBackPressedDispatcher.addCallback(this) {
             when {
                 signResultShown -> dismissSignResultOverlay()
+                bigOverlayShown -> notice("正在核对结果，请稍候")
                 invalidOverlay?.isShowing == true -> dismissInvalidOverlay()
                 !signPanelShown && ::webView.isInitialized && webView.canGoBack() &&
                     !LoginSession.isAuth(webView.url) -> webView.goBack()
@@ -258,8 +264,8 @@ class MainActivity : ComponentActivity() {
                 webViewStarted = true
                 openAccount()
             }
-            if (!credStore.hasCredentials()) {
-                statusText.text = "可在网页直接登录，或在设置中保存账号"
+            if (!credStore.autoLogin()) {
+                statusText.text = "自动登录已关闭，请在网页登录"
             }
             // 开屏静默检查更新：不阻塞主流程，有更新在设置旁显示红色"更新"徽标，失败显示"检查失败"
             val ver = try { packageManager.getPackageInfo(packageName, 0).versionName ?: "?" } catch (e: Exception) { "?" }
@@ -285,7 +291,6 @@ class MainActivity : ComponentActivity() {
     }
 
     private var ready = false
-    private var splashShownAt = 0L
 
     override fun onResume() {
         super.onResume()
@@ -296,6 +301,9 @@ class MainActivity : ComponentActivity() {
             else updateGuidePermState()
         }
         if (::login.isInitialized) login.resume()
+        submission?.let {
+            if (android.os.SystemClock.elapsedRealtime() - it.elapsedStart >= 13000) timeoutSign()
+        }
 
         // 界面风格在设置页被切换时，重建界面让新主题生效（WebView 会自动重跑登录流程）
         val nowStyle = themeStyle()
@@ -330,34 +338,35 @@ class MainActivity : ComponentActivity() {
         else if (preview != null && submission == null) runTestOverlay(preview)
     }
 
-    /** 调试：弹窗测试入口（设置页「弹窗测试」触发）——演示各类结果浮层，方便核对样式与层级 */
+    /** Preview only. No injection, navigation or record writes. */
     private fun runTestOverlay(type: String) {
-        DebugLog.info("界面", "预览动画")
-        when (type) {
-            "success" -> {
-                // 模拟一次真实成功：填好覆盖页文案后弹覆盖页（带彩带），进结果窗口使「返回签到」流程完整
-                resultCourseText?.text = "中国近现代史纲要"
+        if (signResultShown || invalidShown || previewActive || submission != null) return
+        previewActive = true
+        stopListeningQuiet()
+        showBigCodeOverlay("0826")
+        handler.postDelayed({
+            if (previewActive) submissionMessage("等待学校确认")
+        }, 920)
+        handler.postDelayed({
+            if (!previewActive) return@postDelayed
+            dismissBigCodeOverlay()
+            if (isPaused || isDestroyed) {
+                previewActive = false
+                return@postDelayed
+            }
+            if (type == "success") {
+                resultCourseText?.text = "示例课程"
                 resultHoursText?.text = "旷课学时 0 / 课程总学时 48"
                 resultRatioText?.text = "0.00%"
                 resultStatsText?.text = "正常 2    请假 0    迟到 0    旷课 0"
                 showSignResultOverlay()
+            } else {
+                previewActive = false
+                sheet(if (type == "invalid") "演示 · 签到未成功" else "演示 · 未收到确认",
+                    if (type == "invalid") "学校提示签到码无效，请核对后重新输入。" else "网络响应较慢，请先查看学校考勤记录。",
+                    primary = "结束演示", cancel = null, attention = true)
             }
-            "invalid" -> {
-                // 签到码无效弹窗（快速震动两下 + 或网络超时小字 + 重新输入按钮）
-                showInvalidOverlay()
-            }
-            "waiting" -> {
-                // 结果等待：键盘位大转圈过渡，5 秒后自动收起
-                showResultWaiting()
-                handler.postDelayed({ hideResultWaiting() }, 5000)
-            }
-            "bigcode" -> {
-                // 输入瞬间大数字 + 彩带，3 秒后自动收起
-                showBigCodeOverlay("8888")
-                handler.postDelayed({ dismissBigCodeOverlay() }, 3000)
-            }
-            "toast" -> toast("Toast 提示示例：签到码已提交")
-        }
+        }, 2100)
     }
 
     /** 重新从本地课表缓存解析并刷新显示（设置页导入/清除后返回主界面调用） */
@@ -825,39 +834,44 @@ class MainActivity : ComponentActivity() {
             updateSpeechInfoRow()
         }
 
-        // 大数字提示浮层：输码成功（手动/语音）时全屏弹出大号数字，动画切网页（非 toast）
-        bigOverlay = FrameLayout(this)
-        bigOverlay.visibility = View.GONE
-        bigOverlay.setBackgroundColor(0x66000000.toInt())   // 半透明遮罩
-        val bigCard = LinearLayout(this)
-        bigCard.orientation = LinearLayout.VERTICAL
-        bigCard.gravity = Gravity.CENTER
-        bigCard.background = roundedBg(CARD, 30)
-        bigCard.setPadding(dp(48), dp(34), dp(48), dp(34))
-        bigCodeText = TextView(this)
-        // 固定大字号 + 强制单行：80sp 下 4 位数字一行放下，清晰醒目
-        bigCodeText.textSize = 80f
-        bigCodeText.maxLines = 1
-        bigCodeText.setTextColor(ACCENT)
-        bigCodeText.gravity = Gravity.CENTER
-        bigCodeText.letterSpacing = 0.1f
-        bigCodeText.setTypeface(android.graphics.Typeface.DEFAULT_BOLD)
-        bigCard.addView(bigCodeText, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        ))
-        val hint = TextView(this)
-        hint.text = "签到码已提交"
-        hint.textSize = 15f
-        hint.setTextColor(SUB)
-        hint.gravity = Gravity.CENTER
-        hint.setPadding(dp(0), dp(16), dp(0), dp(0))
-        bigCard.addView(hint, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        ))
+        // Measure both cards during the first layout, before a time-sensitive submission.
+        bigOverlay = FrameLayout(this).apply {
+            visibility = View.INVISIBLE
+            isClickable = true
+            setBackgroundColor(0x73000000)
+        }
+        bigCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            background = roundedBg(CARD, 30)
+            setPadding(dp(24), dp(28), dp(24), dp(26))
+        }
+        bigCodeText = TextView(this).apply {
+            text = "0000"
+            textSize = 68f
+            setAutoSizeTextTypeUniformWithConfiguration(26, 68, 2, TypedValue.COMPLEX_UNIT_SP)
+            maxLines = 1
+            setTextColor(ACCENT)
+            gravity = Gravity.CENTER
+            letterSpacing = .09f
+            setTypeface(android.graphics.Typeface.DEFAULT_BOLD)
+        }
+        bigCard.addView(bigCodeText, LinearLayout.LayoutParams(-1, dp(92)))
+        val submitPulse = ProgressBar(this, null, android.R.attr.progressBarStyleSmall).apply {
+            indeterminateTintList = android.content.res.ColorStateList.valueOf(ACCENT)
+        }
+        bigCard.addView(submitPulse, LinearLayout.LayoutParams(dp(24), dp(24)))
+        submitHint = TextView(this).apply {
+            text = "正在填写签到码"
+            textSize = 16f
+            setTextColor(TEXT)
+            gravity = Gravity.CENTER
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+            setPadding(0, dp(12), 0, 0)
+        }
+        bigCard.addView(submitHint, LinearLayout.LayoutParams(-1, -2))
         bigOverlay.addView(bigCard, FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
-            Gravity.CENTER
-        ))
+            minOf(resources.displayMetrics.widthPixels - dp(48), dp(348)), -2, Gravity.CENTER))
         // 浮层加入最外层 FrameLayout（在主内容之上，全屏覆盖）
         rootFrame.addView(root, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
@@ -869,7 +883,8 @@ class MainActivity : ComponentActivity() {
         // 签到完成覆盖页：输码后 URL 跳 #/sign/in/detail（签到成功）自动弹出，
         // 全屏展示考勤统计（数据从网页正文解析），用户点"返回签到"关闭后回签到页继续签下一门
         resultOverlay = FrameLayout(this).apply {
-            visibility = View.GONE
+            visibility = View.INVISIBLE
+            isClickable = true
             setBackgroundColor(0x88000000.toInt())   // 半透明遮罩
         }
         val resultCard = LinearLayout(this).apply {
@@ -890,6 +905,8 @@ class MainActivity : ComponentActivity() {
             setTypeface(android.graphics.Typeface.DEFAULT_BOLD)
             background = roundedBg(0xFFFFFFFF.toInt(), 100)
         }
+        successCard = resultCard
+        successBadge = badgeWrap
         badgeWrap.addView(badge, FrameLayout.LayoutParams(dp(64), dp(64), Gravity.CENTER))
         resultCard.addView(badgeWrap, LinearLayout.LayoutParams(dp(86), dp(86)))
         val resultTitle = TextView(this).apply {
@@ -900,6 +917,7 @@ class MainActivity : ComponentActivity() {
             setTypeface(android.graphics.Typeface.DEFAULT_BOLD)
             setPadding(dp(0), dp(12), dp(0), dp(0))
         }
+        successTitle = resultTitle
         resultCard.addView(resultTitle, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ))
@@ -964,7 +982,7 @@ class MainActivity : ComponentActivity() {
         ).apply { topMargin = dp(18) })
         // 提醒小字（网页真实文案）
         resultCard.addView(TextView(this).apply {
-            text = "提醒：旷课累计超过教学时数三分之一及以上者，取消本课程考试资格。"
+            text = "考勤统计以学校最新记录为准。"
             textSize = 11f
             setTextColor(SUB)
             setPadding(dp(0), dp(12), dp(0), dp(0))
@@ -979,16 +997,16 @@ class MainActivity : ComponentActivity() {
         ).apply { topMargin = dp(20) })
         // 覆盖页卡片：固定宽度（屏宽减边距）避免 WRAP_CONTENT + MATCH_PARENT 组合下长文案
         // （课程名/提醒/考勤统计）换行异常显示不全；高度随内容自适应
-        resultOverlay?.addView(resultCard, FrameLayout.LayoutParams(
-            resources.displayMetrics.widthPixels - dp(48), FrameLayout.LayoutParams.WRAP_CONTENT,
-            Gravity.CENTER
-        ))
+        resultOverlay?.addView(ScrollView(this).apply { addView(resultCard) }, FrameLayout.LayoutParams(
+            minOf(resources.displayMetrics.widthPixels - dp(40), dp(440)), -2, Gravity.CENTER
+        ).apply { setMargins(0, dp(40), 0, dp(40)) })
         rootFrame.addView(resultOverlay, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
         ))
 
         // 彩带层最后 addView：盖在所有浮层（大数字/覆盖页/无效弹窗）之上，纯装饰不拦截点击
-        buildConfettiLayer()
+        celebration = SignCelebration(this, ACCENT, SUCCESS)
+        rootFrame.addView(celebration, FrameLayout.LayoutParams(-1, -1))
 
         // 启动层最后 addView：rootFrame 是 FrameLayout，后加的在最上层——
         // 主界面先铺好，splash 盖在最上面才可见（首帧品牌色由 windowBackground 兜底）
@@ -999,12 +1017,11 @@ class MainActivity : ComponentActivity() {
         }
 
         setContentView(rootFrame)
-        // 秒级时钟：签到面板顶部显示当前时间（精确到秒）
+        val clockFormat = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.CHINA)
         handler.post(object : Runnable {
             override fun run() {
                 if (::clockText.isInitialized) {
-                    clockText.text = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.CHINA)
-                        .format(java.util.Date())
+                    clockText.text = clockFormat.format(java.util.Date())
                 }
                 handler.postDelayed(this, 1000)
             }
@@ -1104,7 +1121,7 @@ class MainActivity : ComponentActivity() {
         ))
         val dScroll = ScrollView(this)
         dScroll.addView(TextView(this).apply {
-            text = Disclaimer.TEXT_TEMPLATE.replace("__VER__", appVersion())
+            text = Markdown.toSpanned(Disclaimer.TEXT_TEMPLATE.replace("__VER__", appVersion()))
             textSize = 14f
             setTextColor(TEXT)
             setLineSpacing(dp(2).toFloat(), 1.2f)
@@ -1122,9 +1139,8 @@ class MainActivity : ComponentActivity() {
         }
         val agreeBtn = button("同意", LIGHT, SUB, big = true, radius = 18)   // 初始灰色；滑到底才变高亮
         agreeBtn.setOnClickListener {
-            // 未滑动到底：灰色点击 → 提示滑动到底阅读全文
-            val maxReach = (dScroll.getChildAt(0)?.height ?: 0) - dScroll.height
-            if (dScroll.scrollY < maxReach - 20) {
+            // 短文本可直接确认，长文本滑到底部后确认。
+            if (dScroll.canScrollVertically(1)) {
                 toast("请滑动到底阅读全文")
                 return@setOnClickListener
             }
@@ -1146,13 +1162,13 @@ class MainActivity : ComponentActivity() {
         dCard.addView(dBtnRow, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dp(16) })
-        // 滚动到底：同意按钮变高亮（未到底保持灰色，点击时提示滑动到底）
-        dScroll.setOnScrollChangeListener { _, _, scrollY, _, _ ->
-            val max = (dScroll.getChildAt(0)?.height ?: 0) - dScroll.height
-            val reached = scrollY >= max - 20
+        fun refreshConsent() {
+            val reached = !dScroll.canScrollVertically(1)
             agreeBtn.background = roundedBg(if (reached) ACCENT else LIGHT, 18)
-            agreeBtn.setTextColor(if (reached) 0xFFFFFFFF.toInt() else SUB)
+            agreeBtn.setTextColor(if (reached) palette.onAccent else SUB)
         }
+        dScroll.doOnPreDraw { refreshConsent() }
+        dScroll.setOnScrollChangeListener { _, _, _, _, _ -> refreshConsent() }
         ov.addView(dCard, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER).apply {
             setMargins(dp(18), dp(48), dp(18), dp(48))
         })
@@ -1219,11 +1235,9 @@ class MainActivity : ComponentActivity() {
     private lateinit var splashSlotRow: LinearLayout
     private lateinit var splashSlots: List<View>
     private lateinit var splashTitle: TextView
-    private var splashAnimSet: AnimatorSet? = null
+    private var splashAnimSet: ValueAnimator? = null
 
-    /** 全屏渐变启动层：主题色渐变 + 光斑 + 图标弹入 + 打卡雷达波纹 + 粒子扩散 +
-     *  四位码槽点亮 + 流光进度条。显示期间 MainActivity 已并行加载网页/探测登录；
-     *  动画总长约 2.4 秒，页面/登录就绪也不会早于最短时长淡出。 */
+    /** 开屏动效从首帧布局完成后开始。 */
     private fun buildSplashLayer() {
         val palette = ThemePalette.palette(themeStyle(), isNight)
         splashLayer = FrameLayout(this)
@@ -1313,79 +1327,48 @@ class MainActivity : ComponentActivity() {
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER
         ))
 
-        // 注意：splashLayer 不在 buildSplashLayer 里 addView——
-        // 必须在主界面 root 之后 addView 才能盖在最上层（FrameLayout 后加的在上）
-        // 兜底：动画总长约 2 秒（图标弹入 → 四位码槽点亮 → 槽平移衔接主页横线），期间后台并行加载
-        splashShownAt = System.currentTimeMillis()
-        handler.post {
-            playSplashAnimation()
+        splashLayer.doOnPreDraw {
+            if (guideOverlay != null || !ValueAnimator.areAnimatorsEnabled()) {
+                dismissSplash()
+            } else if (!splashDismissed) {
+                splashLayer.postOnAnimation { if (!isDestroyed && !splashDismissed) playSplashAnimation() }
+            }
         }
-        handler.postDelayed({ dismissSplash() }, 1400)
     }
 
-    /** 播放开屏动画序列（splash 挂载到 root 之后由 post 触发，保证首帧可渲染） */
     private fun playSplashAnimation() {
-        if (!::splashLayer.isInitialized) return
-        try {
-            val set = AnimatorSet()
-            // 1. 图标弹入（缩小放大回弹）——时长回归 420/620（此前提速版 300/440 观感太赶），
-            //    整体时长由「横条轮流 + 标题并行 + 槽间延迟 100ms」协调
-            val iconAlpha = ObjectAnimator.ofFloat(splashIcon, "alpha", 0f, 1f).setDuration(420)
-            val iconScale = PropertyValuesHolder.ofFloat("scaleX", 0.25f, 1.12f, 1f)
-            val iconScaleY = PropertyValuesHolder.ofFloat("scaleY", 0.25f, 1.12f, 1f)
-            val iconZoom = ObjectAnimator.ofPropertyValuesHolder(splashIcon, iconScale, iconScaleY)
-                .setDuration(620).apply { interpolator = OvershootInterpolator(1.2f) }
-            // 2. 四位码槽逐个点亮（每个槽内 缩放+淡入 并行，槽之间顺序延迟 100ms）
-            val slotAnim = AnimatorSet()
-            splashSlots.forEachIndexed { i, s ->
-                val one = AnimatorSet()
-                one.playTogether(
-                    ObjectAnimator.ofFloat(s, "scaleX", 0f, 1f).setDuration(240),
-                    ObjectAnimator.ofFloat(s, "alpha", 0f, 1f).setDuration(240)
-                )
-                one.startDelay = (i * 100).toLong()
-                slotAnim.playTogether(one)
+        val distance = dp(12)
+        fun phase(t: Float, start: Float, span: Float) =
+            easeOut.getInterpolation(((t - start) / span).coerceIn(0f, 1f))
+        splashAnimSet = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 740
+            interpolator = android.view.animation.LinearInterpolator()
+            addUpdateListener {
+                val t = it.animatedFraction
+                val icon = phase(t, 0f, .56f)
+                splashIcon.alpha = icon
+                splashIcon.scaleX = .72f + .28f * icon
+                splashIcon.scaleY = splashIcon.scaleX
+                for (i in splashSlots.indices) {
+                    val f = phase(t, .14f + i * .085f, .36f)
+                    splashSlots[i].alpha = f
+                    splashSlots[i].scaleX = f
+                }
+                val title = phase(t, .22f, .52f)
+                splashTitle.alpha = title
+                splashTitle.translationY = (1 - title) * distance
+                if (t >= 1f) splashLayer.post { if (!isDestroyed) dismissSplash() }
             }
-            // 3. 标题上移淡入：与四个横条轮流点亮并行开始（不再等横条全部完成），
-            //    营造「横条逐一亮起 + 标题同步上浮」的整体观感（时长回归 420）
-            val titleAnim = AnimatorSet().apply {
-                playTogether(
-                    ObjectAnimator.ofFloat(splashTitle, "alpha", 0f, 1f).setDuration(420),
-                    ObjectAnimator.ofFloat(splashTitle, "translationY", dp(10).toFloat(), 0f).setDuration(420)
-                )
-                startDelay = 0
-            }
-
-            set.playTogether(iconAlpha, iconZoom, slotAnim, titleAnim)
-            splashAnimSet = set
-            set.start()
-        } catch (e: Exception) {
-            // 动画异常不阻塞：直接把关键元素恢复可见
-            splashIcon.alpha = 1f
-            splashIcon.scaleX = 1f
-            splashIcon.scaleY = 1f
-            splashTitle.alpha = 1f
+            start()
         }
     }
 
-    /** 淡出启动层（幂等）；页面/登录就绪也会提前调用，但保证至少展示约 1.4 秒（开屏动画提速后时长），
-     *  之后整层淡出，四位码槽随层一起消失，不做主页平移衔接 */
     private fun dismissSplash() {
         if (splashDismissed || !::splashLayer.isInitialized) return
-        val remain = 1400 - (System.currentTimeMillis() - splashShownAt)
-        if (remain > 0) {
-            handler.postDelayed({ dismissSplash() }, remain)
-            return
-        }
         splashDismissed = true
         splashAnimSet?.cancel()
-        try {
-            splashLayer.animate().alpha(0f).setDuration(450)
-                .withEndAction { splashLayer.visibility = View.GONE }
-                .start()
-        } catch (e: Exception) {
-            splashLayer.visibility = View.GONE
-        }
+        splashLayer.animate().alpha(0f).setDuration(195).setInterpolator(easeOut)
+            .withEndAction { splashLayer.visibility = View.GONE }.start()
     }
 
     // ------------------------------------------------------------------ 原生签到面板
@@ -1417,90 +1400,48 @@ class MainActivity : ComponentActivity() {
         if (signPanelShown) showWebOnly() else showSignPanel()
     }
 
-    /** 大数字提示浮层：输入瞬间全屏弹出大号签到码 + 彩带庆祝；持续显示，网页确认输入完成后由 dismissBigCodeOverlay 收尾并跳转网页 */
     private fun showBigCodeOverlay(code: String) {
-        bigCodeText.text = code
+        bigOverlay.animate().cancel()
+        bigCard.animate().cancel()
         bigOverlayShown = true
-        bigOverlay.visibility = View.VISIBLE
+        slowNotice = false
+        bigCodeText.text = code
+        submitHint.animate().cancel()
+        submitHint.alpha = 1f
+        submitHint.translationY = 0f
+        submitHint.text = if (previewActive) "演示 · 正在填写签到码" else "正在填写签到码"
         bigOverlay.alpha = 0f
-        bigOverlay.scaleX = 0.92f
-        bigOverlay.scaleY = 0.92f
-        bigOverlay.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(180).start()
-        launchConfetti()   // 彩带喷射
+        bigOverlay.visibility = View.VISIBLE
+        bigCard.scaleX = .86f
+        bigCard.scaleY = .86f
+        val offset = if (panelCodeDisplay.isShown && panelCodeDisplay.height > 0) {
+            val pos = IntArray(2)
+            panelCodeDisplay.getLocationInWindow(pos)
+            val center = pos[1] + panelCodeDisplay.height / 2
+            rootFrame.getLocationInWindow(pos)
+            (center - pos[1] - rootFrame.height / 2).coerceIn(-dp(96), dp(96))
+        } else dp(28)
+        bigCard.translationY = offset.toFloat()
+        bigOverlay.animate().alpha(1f).setDuration(190).setInterpolator(easeOut).start()
+        bigCard.animate().translationY(0f).scaleX(1f).scaleY(1f)
+            .setInterpolator(easeOut).setDuration(310).start()
     }
 
-    /** 收起输入浮层，等待学校页面明确确认。 */
+    private fun submissionMessage(message: String) {
+        val label = if (previewActive) "演示 · $message" else message
+        if (!bigOverlayShown || submitHint.text == label) return
+        submitHint.text = label
+        submitHint.arrive()
+    }
+
     private fun dismissBigCodeOverlay() {
         if (!bigOverlayShown) return
         bigOverlayShown = false
-        stopConfetti()
-        bigOverlay.animate().alpha(0f).scaleX(0.88f).scaleY(0.88f).setDuration(220)
-            .withEndAction {
-                bigOverlay.visibility = View.GONE
-                bigOverlay.scaleX = 1f
-                bigOverlay.scaleY = 1f
-            }.start()
-    }
-
-    // ------------------------------------------------------------------ 彩带庆祝动画
-
-    /** 彩带容器（全屏，盖在所有浮层之上，纯装饰不拦截点击） */
-    private lateinit var confettiLayer: FrameLayout
-    private var confettiActive = false
-
-    private fun buildConfettiLayer() {
-        confettiLayer = FrameLayout(this)
-        confettiLayer.visibility = View.GONE
-        rootFrame.addView(confettiLayer, FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
-        ))
-    }
-
-    /** 喷射彩带：在浮层背景上撒 3 波彩色小方块，随机颜色/落点/旋转，每波约 0.9 秒 */
-    private fun launchConfetti() {
-        stopConfetti()
-        if (!::confettiLayer.isInitialized) return
-        confettiActive = true
-        confettiLayer.visibility = View.VISIBLE
-        val colors = intArrayOf(
-            0xFFE53935.toInt(), 0xFFFB8C00.toInt(), 0xFFFDD835.toInt(), 0xFF43A047.toInt(),
-            0xFF1E88E5.toInt(), 0xFF8E24AA.toInt(), 0xFF00ACC1.toInt(), 0xFFFF6F00.toInt()
-        )
-        for (wave in 0 until 3) {
-            handler.postDelayed({
-                if (!confettiActive) return@postDelayed
-                val w = rootFrame.width.coerceAtLeast(1)
-                val h = rootFrame.height.coerceAtLeast(1)
-                for (i in 0 until 10) {
-                    val piece = View(this)
-                    val sz = dp((6 + (i % 4) * 3)).toFloat()
-                    piece.setBackgroundColor(colors[(wave * 3 + i) % colors.size])
-                    val lp = FrameLayout.LayoutParams(sz.toInt(), (sz * 0.6f).toInt())
-                    lp.gravity = Gravity.TOP or Gravity.START
-                    // 从顶部中央偏左/偏右喷出
-                    lp.leftMargin = (w / 2) + (Math.random().toFloat() * w * 0.8f - w * 0.4f).toInt()
-                    lp.topMargin = (h * 0.12f).toInt()
-                    piece.setRotation((Math.random() * 90 - 45).toFloat())
-                    confettiLayer.addView(piece, lp)
-                    val tx = (Math.random() * w * 1.2 - w * 0.6f).toFloat()
-                    val ty = (h * (0.5 + Math.random() * 0.5)).toFloat()
-                    val rot = (360 + Math.random() * 540).toFloat() * (if (Math.random() > 0.5) 1 else -1)
-                    piece.animate().translationX(tx).translationY(ty).rotation(rot)
-                        .alpha(if (Math.random() > 0.5) 0f else 0.6f)
-                        .setDuration((700 + Math.random() * 600).toLong())
-                        .withEndAction { confettiLayer.removeView(piece) }
-                        .start()
-                }
-            }, wave * 320L)
-        }
-    }
-
-    private fun stopConfetti() {
-        confettiActive = false
-        if (::confettiLayer.isInitialized) {
-            confettiLayer.removeAllViews()
-            confettiLayer.visibility = View.GONE
-        }
+        bigCard.animate().cancel()
+        bigCard.animate().scaleX(.94f).scaleY(.94f).translationY(-dp(10).toFloat()).setDuration(165).start()
+        bigOverlay.animate().alpha(0f).setDuration(180).withEndAction {
+            if (!bigOverlayShown) bigOverlay.visibility = View.INVISIBLE
+        }.start()
     }
 
     /** 切到网页（面板整体隐藏，网页全屏）；顶部显示「返回签到」按钮 */
@@ -1524,15 +1465,32 @@ class MainActivity : ComponentActivity() {
             val d = codeDigitViews[i]
             val l = codeLineViews[i]
             if (ch.isEmpty()) {
-                d.visibility = View.INVISIBLE
-                l.alpha = 1f
-            } else {
+                if (d.visibility != View.VISIBLE || d.tag == "leaving") continue
+                d.tag = "leaving"
+                d.animate().cancel()
+                d.animate().alpha(0f).translationY(-dp(6).toFloat()).scaleX(.84f).scaleY(.84f)
+                    .setDuration(110).withEndAction {
+                        if (d.tag == "leaving") {
+                            d.visibility = View.INVISIBLE
+                            d.tag = null
+                        }
+                    }.start()
+                l.animate().cancel()
+                l.scaleX = .25f
+                l.animate().alpha(1f).scaleX(1f).setDuration(135).setInterpolator(easeOut).start()
+            } else if (d.tag == "leaving" || d.visibility != View.VISIBLE || d.text.toString() != ch) {
+                d.tag = null
+                l.animate().cancel()
+                l.animate().alpha(0f).scaleX(.25f).setDuration(90).start()
+                d.animate().cancel()
                 d.text = ch
                 d.visibility = View.VISIBLE
-                l.alpha = 0f
-                d.scaleX = 1f
-                d.scaleY = 1f
-                d.alpha = 1f
+                d.alpha = 0f
+                d.translationY = dp(9).toFloat()
+                d.scaleX = .78f
+                d.scaleY = .78f
+                d.animate().alpha(1f).translationY(0f).scaleX(1f).scaleY(1f)
+                    .setDuration(155).setInterpolator(easeOut).start()
             }
         }
     }
@@ -1542,6 +1500,7 @@ class MainActivity : ComponentActivity() {
      * 网页未就绪时先缓存，就绪后自动补输；del/clear 就地编辑。
      */
     private fun onPanelKey(d: String) {
+        if (previewActive || submission != null || bigOverlayShown || invalidShown || signResultShown) return
         when (d) {
             "del" -> {
                 if (manualCode.isNotEmpty()) manualCode = manualCode.dropLast(1)
@@ -1561,7 +1520,8 @@ class MainActivity : ComponentActivity() {
         if (manualCode.length == 4) {
             val code = manualCode
             manualCode = ""
-            updatePanelDisplay()
+            // Submit immediately. Let the last digit finish underneath the entering card.
+            handler.postDelayed({ if (manualCode.isEmpty()) updatePanelDisplay() }, 250)
             addSpeechInfo("输入", "输满 $code，准备提交")
             if (signReady) {
                 // 网页就绪：整体注入（jsFillCode 盲输，可靠），成功后自动切网页显示结果
@@ -1577,7 +1537,7 @@ class MainActivity : ComponentActivity() {
 
     /** 网页就绪后，把面板上提前输满的码补注入（网页加载慢的容错） */
     private fun flushPendingPanelInput() {
-        if (!signPanelShown || !signReady || submission != null) return
+        if (previewActive || !signPanelShown || !signReady || submission != null) return
         if (pendingPanelCode.isEmpty()) return
         val code = pendingPanelCode
         pendingPanelCode = ""
@@ -1917,25 +1877,27 @@ class MainActivity : ComponentActivity() {
         val signed = st.optBoolean("signed")
         submission?.let { current ->
             val now = android.os.SystemClock.elapsedRealtime()
-            when (current.step(now, signed, invalidShown)) {
+            when (current.step(now, signed, slowNotice)) {
                 SignAttempt.Step.CHECK_DETAIL -> {
-                    val data = Attendance.confirmed(st.optString("detail"))
+                    val detail = st.optString("detail")
+                    val data = Attendance.confirmed(detail)
                     when {
+                        Attendance.rejected(detail) -> {
+                            finishSubmission(SignRecord.STATUS_REJECTED)
+                            showInvalidOverlay("签到未成功", "学校页面提示签到失败，请核对签到码和签到时间。")
+                        }
                         data != null -> confirmSign(data)
                         now - current.elapsedStart >= 12000 -> timeoutSign()
                         else -> {
                             filling = false
-                            dismissBigCodeOverlay()
-                            showResultWaiting()
+                            showResultWaiting("正在核对签到结果")
                             statusText.text = "正在核对学校返回的签到结果…"
                         }
                     }
                 }
                 SignAttempt.Step.WARN -> {
-                    filling = false
-                    dismissBigCodeOverlay()
-                    invalidShown = true
-                    showInvalidOverlay()
+                    slowNotice = true
+                    submissionMessage("学校响应较慢，仍在等待")
                 }
                 SignAttempt.Step.TIMEOUT -> timeoutSign()
                 SignAttempt.Step.WAIT -> Unit
@@ -1960,13 +1922,8 @@ class MainActivity : ComponentActivity() {
                     showSignPanel()
                 }
                 dismissSplash() // 页面就绪：启动层提前淡出（无需等满 1.6 秒）
-                if (filling || invalidShown) return
-                if (resultWaiting) {
-                    // 输码后结果判定中：键盘位保持大大大转圈过渡，键盘与四位横线隐藏
-                    loadingBar?.reveal(true)
-                    panelKeyGrid?.visibility = View.GONE
-                    panelCodeDisplay.visibility = View.GONE
-                } else {
+                if (filling || invalidShown || signResultShown) return
+                if (!resultWaiting) {
                 // Resolve the state once per poll so an unchanged screen never restarts its entrance.
                 loadingBar?.reveal(false)
                 prevSigned = false
@@ -2028,7 +1985,7 @@ class MainActivity : ComponentActivity() {
     // ------------------------------------------------------------------ 签到码输入
 
     private fun submitCode(code: String, source: String = SignRecord.METHOD_MANUAL, asrText: String = "", asrNote: String = "") {
-        if (submission != null || invalidShown || signResultShown || isPaused || !code.matches(Regex("[0-9]{4}"))) return
+        if (previewActive || submission != null || invalidShown || signResultShown || isPaused || !code.matches(Regex("[0-9]{4}"))) return
         if (!signReady || !LoginSession.isSite(webView.url)) {
             toast("签到页尚未就绪，请稍候再输入")
             return
@@ -2044,7 +2001,7 @@ class MainActivity : ComponentActivity() {
         opLog("提交", "正在提交（${if (source == SignRecord.METHOD_VOICE) "语音" else "手动"}）")
         statusText.text = "正在向网页填写签到码…"
         addSpeechInfo("输入", "自动输入 $code")
-        // 输入完成瞬间：立即弹全屏大数字 + 彩带，持续显示直到网页确认后跳转
+        // 提交阶段只展示输入进度，收到学校确认后再播放庆祝动画。
         showBigCodeOverlay(code)
         evalJs(SignInjector.jsFillCode(code)) { pollFillResult(current, 0) }
     }
@@ -2068,8 +2025,6 @@ class MainActivity : ComponentActivity() {
                     statusText.text = "正在签到"
                     addSpeechInfo("输入", "自动输入 ${current.code} 完成，等待签到结果")
                     opLog("提交", "网页已确认输入（第${attempt}次检查）")
-                    // 网页已确认输入完成：收起大数字浮层（彩带停止），键盘位显示大转圈过渡等结果判定
-                    dismissBigCodeOverlay()
                     showResultWaiting()
                 }
                 res != null && res.startsWith("fail:") -> {
@@ -2078,7 +2033,7 @@ class MainActivity : ComponentActivity() {
                     val u = webView.url ?: ""
                     if (u.contains("#/sign/in/detail") || signResultShown) {
                         filling = false
-                        dismissBigCodeOverlay()
+                        showResultWaiting("正在核对签到结果")
                     } else {
                         filling = false
                         finishSubmission(SignRecord.STATUS_INJECT_FAIL)
@@ -2086,8 +2041,7 @@ class MainActivity : ComponentActivity() {
                         statusText.text = "网页未确认输入，请点「查看网页」手动签到"
                         addSpeechInfo("输入", "自动输入失败：$reason")
                         DebugLog.warn("提交", "网页未确认输入")
-                        toast("自动输入失败，请手动输入或直接在页面上操作")
-                        dismissBigCodeOverlay()
+                        showInvalidOverlay("未能自动填写", "网页没有确认输入。请先查看网页，必要时手动填写签到码。")
                     }
                 }
                 else -> handler.postDelayed({ pollFillResult(current, attempt + 1) }, 120)
@@ -2107,10 +2061,7 @@ class MainActivity : ComponentActivity() {
 
     private fun timeoutSign() {
         finishSubmission(SignRecord.STATUS_INVALID)
-        dismissBigCodeOverlay()
-        hideResultWaiting()
-        if (!invalidShown) showInvalidOverlay()
-        invalidShown = true
+        showInvalidOverlay("未收到签到确认", "学校尚未返回结果。请先查看考勤记录，避免重复提交。")
         DebugLog.warn("提交", "未收到学校确认，请核对网页结果")
     }
 
@@ -2129,11 +2080,10 @@ class MainActivity : ComponentActivity() {
         showSignResultOverlay()
     }
 
-    /** 输码后结果判定中：键盘位显示大大大转圈过渡，键盘与四位横线隐藏；
-     *  时钟上方的大标题（panelTitleText）切换为「正在签到」 */
-    private fun showResultWaiting() {
+    private fun showResultWaiting(message: String = "等待学校确认") {
+        submissionMessage(message)
+        if (resultWaiting) return
         resultWaiting = true
-        loadingBar?.reveal(true)
         panelKeyGrid?.visibility = View.GONE
         panelCodeDisplay.visibility = View.GONE
         panelTitleText.text = "正在签到"
@@ -2148,16 +2098,15 @@ class MainActivity : ComponentActivity() {
         panelTitleText.setTextColor(if (signReady) TEXT else SUB)
     }
 
-    /** 5 秒内未收到确认时先提示用户，再等待 3 秒。 */
-    private fun showInvalidOverlay() {
-        if (submission != null) DebugLog.warn("提交", "5 秒内未收到确认，继续检查 3 秒")
-        // 继续等待延迟回包，避免同一次提交同时写入失败和成功。
-        hideResultWaiting()                        // 收掉结果等待转圈
-        vibrateDouble()                            // 失败：快速震动两下
-        statusText.text = "请先核对网页上的签到结果"
+    private fun showInvalidOverlay(title: String, message: String) {
         if (invalidOverlay?.isShowing == true) return
-        invalidOverlay = sheet("未收到签到确认", "可能是网络延迟或签到码有误。请先核对学校考勤结果，避免重复提交。",
-            primary = "查看网页结果", cancel = "重新输入", onCancel = {
+        invalidShown = true
+        dismissBigCodeOverlay()
+        hideResultWaiting()
+        vibrateDouble()
+        statusText.text = title
+        invalidOverlay = sheet(title, message,
+            primary = "查看网页结果", cancel = "重新输入", attention = true, onCancel = {
                 dismissInvalidOverlay()
                 if (LoginSession.isSite(webView.url) && webView.url?.contains("#/sign/in/detail") == true) {
                     prevSigned = false
@@ -2172,7 +2121,6 @@ class MainActivity : ComponentActivity() {
 
     /** 关闭无效弹窗 → 恢复键盘，可重输 */
     private fun dismissInvalidOverlay() {
-        if (invalidShown) finishSubmission(SignRecord.STATUS_INVALID)
         invalidShown = false
         invalidOverlay?.dismiss()
         manualCode = ""
@@ -2189,29 +2137,51 @@ class MainActivity : ComponentActivity() {
     private fun showSignResultOverlay() {
         if (signResultShown) return
         signResultShown = true
-        prevSigned = true
-        signReady = false
-        // 隐藏四位码槽：码槽底部横线位于屏幕中部，会透过覆盖页半透明遮罩横穿圆角卡片（观感被"挡住"）；
-        // 覆盖页关闭后由签到页状态机（signReady=true）自动恢复显示
-        panelCodeDisplay?.visibility = View.GONE
-        launchConfetti()   // 成功彩带（盖在覆盖页之上）
+        if (!previewActive) {
+            prevSigned = true
+            signReady = false
+            panelCodeDisplay.visibility = View.GONE
+        }
+        successTitle.text = if (previewActive) "演示 · 签到成功" else "签到成功"
         resultLoadingBar?.visibility = View.GONE
         val ov = resultOverlay ?: return
+        (ov.getChildAt(0) as? ScrollView)?.scrollTo(0, 0)
+        ov.animate().cancel()
         ov.alpha = 0f
-        ov.scaleX = 0.96f
-        ov.scaleY = 0.96f
         ov.visibility = View.VISIBLE
-        ov.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(220).start()
+        ov.animate().alpha(1f).setDuration(220).setInterpolator(easeOut).start()
+        successCard.animate().cancel()
+        successCard.translationY = dp(26).toFloat()
+        successCard.scaleX = .93f
+        successCard.scaleY = .93f
+        successCard.animate().translationY(0f).scaleX(1f).scaleY(1f)
+            .setDuration(325).setInterpolator(easeOut).start()
+        successBadge.animate().cancel()
+        successBadge.scaleX = .54f
+        successBadge.scaleY = .54f
+        successBadge.alpha = 0f
+        successBadge.animate().scaleX(1f).scaleY(1f).alpha(1f).setStartDelay(75)
+            .setDuration(305).setInterpolator(android.view.animation.OvershootInterpolator(1.5f)).start()
+        celebration.play()
     }
 
-    /** 关闭覆盖页 → 回签到页（整页导航 #/sign/in 恢复输入框），可继续签下一门 */
     private fun dismissSignResultOverlay() {
         if (!signResultShown) return
         signResultShown = false
-        stopConfetti()
-        resultOverlay?.visibility = View.GONE
+        celebration.stop()
+        resultOverlay?.let { ov ->
+            ov.animate().cancel()
+            ov.animate().alpha(0f).setDuration(180).withEndAction {
+                if (!signResultShown) ov.visibility = View.INVISIBLE
+            }.start()
+        }
+        successCard.animate().translationY(dp(20).toFloat()).scaleX(.96f).scaleY(.96f).setDuration(180).start()
+        if (previewActive) {
+            previewActive = false
+            return
+        }
         prevSigned = false    // 允许导航回签到页
-        statusText.text = "签到就绪"
+        statusText.text = "正在重新打开签到页…"
         // 无条件整页导航回签到页（不依赖 URL 判断——前端 SPA 可能 hash 已变但视图未切，卡在 detail 导致面板一直加载）。
         // 正在 SSO 登录页则打断登录流程，不动。
         val u = webView.url ?: ""
@@ -2344,6 +2314,7 @@ class MainActivity : ComponentActivity() {
 
     /** 自动监听：登录进入签到页后自动开始持续切片识别（仅 MIMO 引擎 + 已配 Key） */
     private fun maybeAutoListen() {
+        if (previewActive) return
         if (!credStore.autoListen()) return
         if (listenPaused) return   // 用户手动暂停中：不自动拉起（离开界面再回来自动清除恢复）
         // 主界面在后台（设置页/课表/多任务/切走）：绝不启动监听——pollTick 后台仍会轮询，

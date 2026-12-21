@@ -657,10 +657,9 @@ class SettingsActivity : ComponentActivity() {
         testBtn.setOnClickListener {
             sheetMenu("动画与弹窗测试", listOf(
                 "开屏动画（重新进入主界面）" to { launchTest("splash") },
-                "签到成功覆盖页 + 彩带" to { launchTest("success") },
-                "大数字 + 彩带" to { launchTest("bigcode") },
-                "签到码无效弹窗" to { launchTest("invalid") },
-                "结果等待转圈" to { launchTest("waiting") },
+                "提交 → 等待 → 签到成功" to { launchTest("success") },
+                "提交 → 等待 → 签到失败" to { launchTest("invalid") },
+                "提交 → 等待 → 未收到确认" to { launchTest("waiting") },
                 "底部浮层提示（本页演示）" to { snack("这是底部浮层示例，2 秒后自动消失") },
                 "底部提示卡（本页演示）" to { warn("底部提示卡示例", "失败或需确认的场景使用这种卡片，需手动点「知道了」关闭。") }
             ))
