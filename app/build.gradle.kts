@@ -31,6 +31,7 @@ android {
 }
 
 dependencies {
+    testImplementation("junit:junit:4.13.2")
     implementation("androidx.activity:activity-compose:1.12.4")
     implementation("androidx.compose.foundation:foundation:1.10.3")
     implementation("top.yukonga.miuix.kmp:miuix:0.8.8")

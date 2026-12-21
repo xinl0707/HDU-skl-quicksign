@@ -13,6 +13,7 @@ internal class LoginSession(
     private val credentials: CredentialStore,
     private val message: (String) -> Unit,
     private val manual: () -> Unit,
+    private val retry: (String) -> Unit,
     private val authenticated: () -> Unit
 ) {
     companion object {
@@ -26,9 +27,10 @@ internal class LoginSession(
             "cas.hdu.edu.cn", "sso.hdu.edu.cn" -> true
             else -> false
         }
+        private val io = java.util.concurrent.Executors.newSingleThreadExecutor()
         fun flush() {
             val manager = CookieManager.getInstance()
-            Thread { manager.flush() }.start()
+            io.execute { runCatching { manager.flush() }.onFailure { DebugLog.warn("登录", "会话写入失败") } }
         }
     }
 
@@ -48,12 +50,29 @@ internal class LoginSession(
     private var windowStart = 0L
     private var failures = 0
     private var active = false
+    private var blocked = false
+    private var lastProbeAt = 0L
+
+    private fun progress(text: String) {
+        DebugLog.info("登录", text)
+        message(text)
+    }
+
+    fun failed(text: String) {
+        if (blocked) return
+        blocked = true
+        generation++
+        busy = false
+        DebugLog.warn("登录", text)
+        retry(text)
+    }
 
     private var revision = credentials.credentialRevision()
     private var autoLogin = credentials.autoLogin()
 
     fun reset() {
         navigating(null)
+        DebugLog.info("登录", "重新检查会话")
         manualOnly = false
         submitted = false
         redirects = 0
@@ -72,7 +91,7 @@ internal class LoginSession(
         val changed = revision != credentials.credentialRevision() || autoLogin != credentials.autoLogin()
         revision = credentials.credentialRevision()
         autoLogin = credentials.autoLogin()
-        if (changed && isAuth(view.url) && !credentials.needsSessionReset()) {
+        if (changed && (isAuth(view.url) || blocked) && !credentials.needsSessionReset()) {
             reset()
             view.loadUrl(SignInjector.HOME_URL)
         }
@@ -81,10 +100,14 @@ internal class LoginSession(
     fun navigating(url: String?) {
         generation++
         busy = false
+        blocked = false
+        lastProbeAt = 0
         verified = false
         nextCheck = 0
         attempts = 0
+        if (isSite(url)) DebugLog.info("登录", "开始加载签到页")
         if (!isAuth(url)) return
+        DebugLog.info("登录", "进入数字杭电认证页")
         val now = SystemClock.elapsedRealtime()
         if (now - windowStart > 15000) {
             windowStart = now
@@ -92,37 +115,66 @@ internal class LoginSession(
         }
         if (++authPages > 6) {
             view.stopLoading()
-            handOff("认证跳转次数过多，请手动登录")
+            failed("认证反复跳转，已暂停。请检查网络后重试。")
         }
     }
 
     private fun handOff(reason: String) {
         manualOnly = true
+        DebugLog.warn("登录", reason)
         message(reason)
         manual()
     }
 
     fun check() {
-        if (!active || busy || SystemClock.elapsedRealtime() < nextCheck) return
+        if (!active || blocked || busy || SystemClock.elapsedRealtime() < nextCheck) return
         val url = view.url
         when {
-            isSite(url) -> evaluate(probe, ::onProbe)
+            isSite(url) -> {
+                if (lastProbeAt == 0L) lastProbeAt = SystemClock.elapsedRealtime()
+                evaluate(probe, ::onProbe)
+            }
             isAuth(url) && !manualOnly -> {
                 if (submitted) return handOff("已提交一次，请查看认证结果或手动完成验证")
                 if (!credentials.autoLogin()) return handOff("自动登录已关闭，请手动登录")
-                val user = credentials.username()
-                val password = credentials.password()
-                if (user.isNullOrBlank() || password.isNullOrEmpty()) return handOff("请在设置中保存学号和密码")
-                evaluate("$form(${JSONObject.quote(user)},${JSONObject.quote(password)})") { result ->
+                checkForm()
+            }
+        }
+    }
+
+    private fun checkForm() {
+        val page = generation
+        val origin = view.url
+        busy = true
+        io.execute {
+            val user = credentials.username()
+            val password = credentials.password()
+            view.post {
+                if (page != generation) return@post
+                busy = false
+                if (!active || origin != view.url || !isAuth(view.url) || manualOnly ||
+                    revision != credentials.credentialRevision() || !credentials.autoLogin()) return@post
+                if (user.isNullOrBlank() || password.isNullOrEmpty()) {
+                    handOff("请在设置中补全数字杭电账号，或在网页手动登录。")
+                    return@post
+                }
+                val args = "${JSONObject.quote(user)},${JSONObject.quote(password)}"
+                evaluate("$form($args, false)") { result ->
                     when (result) {
-                        "submitted" -> {
-                            message("已提交登录，正在等待认证…")
+                        "ready" -> {
+                            // Reserve the one click before a fast redirect can invalidate the JS callback.
+                            submitted = true
                             nextCheck = SystemClock.elapsedRealtime() + 4000
+                            progress("正在提交登录，请稍候…")
+                            evaluate("$form($args, true)") { clicked ->
+                                if (clicked != "submitted") handOff("登录页面已变化，请在网页确认后登录。")
+                            }
                         }
-                        "challenge" -> handOff("请手动完成验证码或二次验证")
-                        "filled" -> message("已填写账号，等待登录按钮就绪…")
-                        "waiting" -> if (++attempts >= 9) handOff("登录表单未就绪，请手动登录")
-                        else -> handOff("请检查登录表单并手动完成认证")
+                        "challenge" -> handOff("请在网页完成验证码或二次验证。")
+                        "rejected" -> handOff("认证未通过，请核对账号和网页提示。")
+                        "filled" -> progress("账号已填写，等待登录按钮就绪…")
+                        "waiting" -> if (++attempts >= 9) handOff("暂时无法自动登录，请在网页继续。")
+                        else -> handOff("请在网页核对账号并完成登录。")
                     }
                 }
             }
@@ -137,7 +189,6 @@ internal class LoginSession(
             if (page != generation) return@evaluateJavascript
             busy = false
             val result = runCatching { JSONTokener(raw).nextValue() as? String }.getOrNull()
-            if (result == "submitted") submitted = true
             if (!active || view.url != url) return@evaluateJavascript
             consume(result ?: "invalid")
         }
@@ -146,15 +197,22 @@ internal class LoginSession(
     private fun onProbe(result: String) {
         val now = SystemClock.elapsedRealtime()
         when {
-            result == "pending" || result == "skip" -> return
+            result == "pending" || result == "skip" -> {
+                if (now - lastProbeAt > 9000) failed("登录状态检查超时，请检查网络后重试。")
+                return
+            }
             result == "ok" -> {
+                val seconds = (now - lastProbeAt) / 1000.0
+                lastProbeAt = 0
+                DebugLog.info("登录", "会话检查通过，耗时 ${"%.2f".format(seconds)} 秒")
                 nextCheck = now + 300000
+                val recovered = failures > 0
                 failures = 0
                 redirects = 0
                 authPages = 0
                 submitted = false
                 manualOnly = false
-                if (!verified) {
+                if (!verified || recovered) {
                     verified = true
                     flush()
                     authenticated()
@@ -165,15 +223,23 @@ internal class LoginSession(
                 if (++redirects > 2) {
                     nextCheck = now + 60000
                     redirects = 0
-                    return handOff("认证未完成，请在设置中选择重新登录")
+                    return failed("登录状态仍未更新，请在设置中选择「重新登录」。")
                 }
                 nextCheck = now + 6000
-                message("会话已过期，正在打开数字杭电…")
+                progress("需要登录，正在打开数字杭电…")
                 view.loadUrl(result.substringAfter(':'))
             }
             else -> {
-                nextCheck = now + 3000
-                if (++failures >= 2) message("暂时无法确认登录状态，正在重试…")
+                lastProbeAt = 0
+                failures++
+                val reason = when (result) {
+                    "timeout" -> "登录检查超时"
+                    "network" -> "无法连接学校服务"
+                    else -> "学校返回的登录信息无法识别"
+                }
+                if (failures >= 3) return failed("$reason。已保留会话，请稍后重试。")
+                nextCheck = now + failures * 2000L
+                progress("$reason，${failures * 2} 秒后重试…")
             }
         }
     }

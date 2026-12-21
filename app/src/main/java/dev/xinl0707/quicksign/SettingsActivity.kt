@@ -27,7 +27,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 
 /**
- * 设置页 v4.0（账号与安全 / 签到与语音 / 课表 / 外观 / 关于与调试）。
+ * 设置页 v4.0（账号与安全 / 签到与语音 / 课表 / 外观 / 运行与诊断 / 关于应用）。
  * 设计语言：iOS 式分组 + Tesla 式克制深色 + 主题色只出现在该出现的地方。
  * 交互约定：Switch 替代 CheckBox、底部浮层替代 Toast、居中警示卡处理失败、
  * 自绘弹层替代系统 AlertDialog、主题卡/开关带轻震动反馈、高级配置默认折叠。
@@ -127,15 +127,35 @@ class SettingsActivity : ComponentActivity() {
         }
     }
 
+    private val reports = LogExport(this)
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        reports.save(outState)
+        super.onSaveInstanceState(outState)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        reports.restore(savedInstanceState)
         credStore = CredentialStore(this)
         buildUi()
-        if (firstRun) {
-            onBackPressedDispatcher.addCallback(this) {
-                snack("请点击右上角「保存」完成设置")
-            }
+        onBackPressedDispatcher.addCallback(this) {
+            if (firstRun) snack("请填写账号和密码，再点右上角「保存」。")
+            else closeSettings()
         }
+    }
+
+    private fun closeSettings() {
+        if (!accountDirty || (userInput.text.isNotBlank() && passInput.text.isNotEmpty())) {
+            finish()
+            return
+        }
+        android.app.AlertDialog.Builder(this)
+            .setTitle("账号信息尚未填完")
+            .setMessage("学号和密码需要一起保存。现在返回会保留原来的账号。")
+            .setNegativeButton("继续填写", null)
+            .setPositiveButton("放弃修改") { _, _ -> finish() }
+            .show()
     }
 
     override fun onDestroy() {
@@ -176,10 +196,10 @@ class SettingsActivity : ComponentActivity() {
         TextView(this).apply {
             text = label
             textSize = if (big) 15f else 13f
-            setTextColor(fg)
+            setTextColor(if (bg == ACCENT) palette.onAccent else fg)
             gravity = Gravity.CENTER
             background = roundedBg(bg, radius)
-            minHeight = dp(if (big) 46 else 40)
+            minHeight = dp(if (big) 48 else 44)
             setPadding(dp(14), 0, dp(14), 0)
             isClickable = true
         }
@@ -208,11 +228,12 @@ class SettingsActivity : ComponentActivity() {
             textSize = 15f
             setTextColor(TEXT)
             setHintTextColor(HINT)
-            background = roundedBg(CARD, 14)
+            background = roundedBg(LIGHT, 14)
+            minimumHeight = dp(48)
             setPadding(dp(12), dp(10), dp(12), dp(10))
             // 聚焦态：主题色描边 + 恢复常态
             onFocusChangeListener = View.OnFocusChangeListener { v, has ->
-                val bg = roundedBg(CARD, 14)
+                val bg = roundedBg(LIGHT, 14)
                 if (has) bg.setStroke(dp(2), ACCENT)
                 v.background = bg
             }
@@ -443,7 +464,7 @@ class SettingsActivity : ComponentActivity() {
         } catch (e: Exception) {}
 
         // 根容器：浮层（snack/警示卡/弹层）都挂在这层之上
-        rootFrame = FrameLayout(this).apply { setBackgroundColor(BG) }
+        rootFrame = FrameLayout(this).apply { setBackgroundColor(BG); fitsSystemWindows = true }
 
         val scroll = ScrollView(this).apply {
             isFillViewport = true
@@ -451,8 +472,7 @@ class SettingsActivity : ComponentActivity() {
         }
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            fitsSystemWindows = true
-            setPadding(dp(20), dp(10), dp(20), dp(28))
+            setPadding(dp(16), dp(12), dp(16), dp(32))
         }
         scroll.addView(root)
         rootFrame.addView(scroll, FrameLayout.LayoutParams(
@@ -463,11 +483,10 @@ class SettingsActivity : ComponentActivity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        if (firstRun) {
-            titleRow.addView(View(this), LinearLayout.LayoutParams(dp(64), dp(40)))
-        } else {
+        if (!firstRun) {
             val backBtn = TextView(this).apply {
                 text = "‹"
+                contentDescription = "返回签到页"
                 textSize = 22f
                 setTextColor(TEXT)
                 gravity = Gravity.CENTER
@@ -475,10 +494,10 @@ class SettingsActivity : ComponentActivity() {
                 setPadding(0, 0, 0, dp(2))
                 isClickable = true
             }
-            backBtn.setOnClickListener { finish() }
-            titleRow.addView(backBtn, LinearLayout.LayoutParams(dp(40), dp(40)))
+            backBtn.setOnClickListener { closeSettings() }
+            titleRow.addView(backBtn, LinearLayout.LayoutParams(dp(48), dp(48)))
         }
-        titleRow.addView(label("设置", 28f, TEXT).apply {
+        titleRow.addView(label(if (firstRun) "首次设置" else "设置", 25f, TEXT).apply {
             gravity = Gravity.CENTER_VERTICAL
             setTypeface(android.graphics.Typeface.DEFAULT_BOLD)
             setPadding(dp(12), 0, 0, 0)
@@ -486,7 +505,7 @@ class SettingsActivity : ComponentActivity() {
         if (firstRun) {
             val saveTop = button("保存", ACCENT, 0xFFFFFFFF.toInt(), radius = 16)
             saveTop.setOnClickListener { save() }
-            titleRow.addView(saveTop, LinearLayout.LayoutParams(dp(64), dp(40)))
+            titleRow.addView(saveTop, LinearLayout.LayoutParams(dp(76), dp(48)))
         }
         root.addView(titleRow, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
@@ -494,6 +513,11 @@ class SettingsActivity : ComponentActivity() {
 
         // ========== 账号与安全 ==========
         val accountBlock = block("账号与安全")
+        accountBlock.addView(label(if (firstRun) "填写数字杭电账号后，点右上角保存。"
+            else "完整的账号和密码会自动保存在本机。更换学号后需重新输入密码。", 13f, SUB).apply {
+            setLineSpacing(0f, 1.15f)
+            setPadding(0, 0, 0, dp(12))
+        })
         accountBlock.addView(label("学号（数字杭电账号）", 13f, SUB))
         userInput = edit("请输入学号").apply { setText(credStore.username() ?: "") }
         accountBlock.addView(userInput, LinearLayout.LayoutParams(
@@ -539,6 +563,10 @@ class SettingsActivity : ComponentActivity() {
                 .apply { topMargin = dp(6) })
         if (!firstRun) {
             accountBlock.addView(linkRow("重新登录", "清除本应用网页会话，保留已保存的账号和签到记录") {
+                if (accountDirty && (userInput.text.isBlank() || passInput.text.isEmpty())) {
+                    snack("请先填写完整的学号和密码。")
+                    return@linkRow
+                }
                 android.app.AlertDialog.Builder(this)
                     .setTitle("重新登录数字杭电？")
                     .setMessage("将清除本应用 WebView 的 Cookie 和网页存储。下次打开签到页时重新认证。")
@@ -729,8 +757,12 @@ class SettingsActivity : ComponentActivity() {
         ).apply { bottomMargin = dp(12) })
 
         // ========== 关于与调试 ==========
-        val aboutBlock = block("关于与调试")
-        aboutBlock.addView(switchRow("显示运行日志", "日志始终自动记录；此开关仅控制本页实时显示", credStore.debugEnabled()) { checked ->
+        val aboutBlock = block("运行与诊断")
+        aboutBlock.addView(label("仅保留当前进程最近 1,000 条日志。遇到登录问题，请在关闭应用前导出登录诊断。", 13f, SUB).apply {
+            setLineSpacing(0f, 1.2f)
+            setPadding(0, 0, 0, dp(6))
+        })
+        aboutBlock.addView(switchRow("实时预览", "显示最近 150 条，不影响记录和导出", credStore.debugEnabled()) { checked ->
             credStore.setDebugEnabled(checked)
             logText.visibility = if (checked) View.VISIBLE else View.GONE
         }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
@@ -750,14 +782,15 @@ class SettingsActivity : ComponentActivity() {
         aboutBlock.addView(logText, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, dp(180)
         ).apply { topMargin = dp(6) })
-        // 日志区右上角「清空」小按钮
+        // 将清空与导出操作分开，避免误触。
         val clearRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.END
         }
         val clearBtn = TextView(this).apply {
             text = "清空日志"
-            textSize = 11f
+            minimumHeight = dp(44)
+            textSize = 13f
             setTextColor(SUB)
             gravity = Gravity.CENTER
             background = roundedBg(LIGHT, 100)
@@ -765,9 +798,15 @@ class SettingsActivity : ComponentActivity() {
             isClickable = true
         }
         clearBtn.setOnClickListener {
-            DebugLog.clear()
-            logText.text = "（日志已清空）"
-            snack("日志已清空")
+            android.app.AlertDialog.Builder(this)
+                .setTitle("清空运行日志？")
+                .setMessage("清空后无法恢复。已保存的签到记录和导出文件不受影响。")
+                .setNegativeButton("取消", null)
+                .setPositiveButton("清空") { _, _ ->
+                    DebugLog.clear()
+                    logText.text = ""
+                    snack("运行日志已清空")
+                }.show()
         }
         clearRow.addView(clearBtn, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
@@ -780,8 +819,8 @@ class SettingsActivity : ComponentActivity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
         }
-        val exportBtn = button("导出调试记录", LIGHT, ACCENT, radius = 16)
-        exportBtn.setOnClickListener { exportDebug() }
+        val exportBtn = button("导出日志", ACCENT, 0xFFFFFFFF.toInt(), big = true, radius = 16)
+        exportBtn.setOnClickListener { reports.chooseScope() }
         btnRow.addView(exportBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         val testBtn = button("动画测试", LIGHT, ACCENT, radius = 16)
         testBtn.setOnClickListener {
@@ -800,9 +839,11 @@ class SettingsActivity : ComponentActivity() {
         aboutBlock.addView(btnRow, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dp(8) })
+        root.addView(aboutBlock, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) })
+        val appInfo = block("关于应用")
         // 免责声明 + 版本 行
         val disclaimerRow = linkRow("免责声明", "查看完整版（随版本更新）") { showDisclaimer() }
-        aboutBlock.addView(disclaimerRow, LinearLayout.LayoutParams(
+        appInfo.addView(disclaimerRow, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dp(8) })
         val versionRow = linkRow("版本 ${appVersion()}", "GitHub 仓库 · xinl0707/HDU-skl-quicksign") {
@@ -810,10 +851,10 @@ class SettingsActivity : ComponentActivity() {
                 startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/xinl0707/HDU-skl-quicksign")))
             } catch (e: Exception) { snack("无法打开链接") }
         }
-        aboutBlock.addView(versionRow, LinearLayout.LayoutParams(
+        appInfo.addView(versionRow, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dp(2) })
-        root.addView(aboutBlock, LinearLayout.LayoutParams(
+        root.addView(appInfo, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
         ))
 
@@ -822,7 +863,7 @@ class SettingsActivity : ComponentActivity() {
         // 日志定时刷新（1 秒）：内容未变化不重设（避免打断用户正在滚动查看的位置）
         handler.post(object : Runnable {
             override fun run() {
-                if (logText.visibility == View.VISIBLE) {
+                if (logText.isShown && hasWindowFocus()) {
                     val dump = DebugLog.dump()
                     if (dump != logText.text.toString()) {
                         val sy = logText.scrollY
@@ -840,6 +881,8 @@ class SettingsActivity : ComponentActivity() {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(60)
+            setPadding(0, dp(8), 0, dp(8))
             isClickable = true
         }
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -998,116 +1041,5 @@ class SettingsActivity : ComponentActivity() {
         snack("设置已保存")
         if (close) finish()
         return true
-    }
-
-    /** 导出调试记录：先弹时间范围选择（按「几月几日几点几分 App 打开」筛选日志），再保存+分享 */
-    private fun exportDebug() {
-        val mask = View(this).apply { setBackgroundColor(0x66000000.toInt()) }
-        val card = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = roundedBg(CARD, 20)
-            setPadding(dp(22), dp(18), dp(22), dp(16))
-        }
-        card.addView(label("导出调试记录", 17f, TEXT).apply {
-            gravity = Gravity.CENTER
-            setTypeface(android.graphics.Typeface.DEFAULT_BOLD)
-        })
-        card.addView(label("选择导出范围：自所选打开时刻起，至当前的日志", 11f, SUB).apply {
-            gravity = Gravity.CENTER
-            setPadding(dp(0), dp(6), dp(0), dp(0))
-        })
-        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val sessions = DebugLog.sessionStarts()
-        sessions.forEachIndexed { i, ts ->
-            // 最近一次登记为「本次打开」，其余按完整时刻展示（几月几日几点几分打开）
-            val text = if (i == sessions.size - 1) "本次打开 · ${DebugLog.formatSession(ts)}"
-                       else "打开 · ${DebugLog.formatSession(ts)}"
-            val row = button(text, LIGHT, TEXT, radius = 14)
-            row.setOnClickListener {
-                rootFrame.removeView(mask); rootFrame.removeView(card)
-                doExport(DebugLog.dumpFrom(ts))
-            }
-            list.addView(row, LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(42)
-            ).apply { topMargin = if (i == 0) dp(8) else dp(6) })
-        }
-        val allRow = button("导出全部日志", LIGHT, ACCENT, radius = 14)
-        allRow.setOnClickListener {
-            rootFrame.removeView(mask); rootFrame.removeView(card)
-            doExport(DebugLog.dump())
-        }
-        list.addView(allRow, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, dp(42)
-        ).apply { topMargin = dp(6) })
-        val cancel = button("取消", ACCENT, 0xFFFFFFFF.toInt(), radius = 16)
-        cancel.setOnClickListener { rootFrame.removeView(mask); rootFrame.removeView(card) }
-        list.addView(cancel, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, dp(44)
-        ).apply { topMargin = dp(10) })
-        card.addView(list)
-        rootFrame.addView(mask, FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-        rootFrame.addView(card, FrameLayout.LayoutParams(
-            resources.displayMetrics.widthPixels - dp(40), ViewGroup.LayoutParams.WRAP_CONTENT,
-            Gravity.CENTER
-        ))
-        card.alpha = 0f; card.scaleX = 0.94f; card.scaleY = 0.94f
-        card.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(220).start()
-    }
-
-    /** 实际导出：指定日志内容 + 页面抓取详情，保存到本机并调起分享（发到微信/备忘录均可） */
-    private fun doExport(logs: String) {
-        DebugLog.info("设置", "执行调试记录导出")
-        try {
-            val sb = StringBuilder()
-            sb.append("上课啦 调试导出 ")
-                .append(java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.CHINA).format(java.util.Date()))
-                .append("\n")
-            sb.append("========================================\n")
-            sb.append("【运行日志】\n").append(logs)
-            sb.append("\n========================================\n")
-            sb.append("【页面抓取详情】（覆盖界面设计依据）\n").append(DebugLog.capturesText())
-            val content = sb.toString()
-
-            // 1) 保存到安卓「下载」目录（Download/上课啦），API 29+ 用 MediaStore 免权限；低版本写应用目录兜底
-            var savedPath = ""
-            try {
-                if (Build.VERSION.SDK_INT >= 29) {
-                    val values = android.content.ContentValues().apply {
-                        put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, "debug_${System.currentTimeMillis()}.txt")
-                        put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "text/plain")
-                        put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, android.os.Environment.DIRECTORY_DOWNLOADS + "/上课啦")
-                        put(android.provider.MediaStore.MediaColumns.IS_PENDING, 1)
-                    }
-                    val uri = contentResolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                    if (uri != null) {
-                        contentResolver.openOutputStream(uri)?.use { it.write(content.toByteArray()) }
-                        values.clear()
-                        values.put(android.provider.MediaStore.MediaColumns.IS_PENDING, 0)
-                        contentResolver.update(uri, values, null, null)
-                        savedPath = "下载/上课啦/debug_xxx.txt（相册 App 或文件管理器中查看）"
-                    }
-                } else {
-                    val dir = getExternalFilesDir("logs") ?: filesDir
-                    if (!dir.exists()) dir.mkdirs()
-                    val f = java.io.File(dir, "debug_${System.currentTimeMillis()}.txt")
-                    f.writeText(content)
-                    savedPath = f.absolutePath
-                }
-            } catch (e: Exception) {
-                savedPath = ""
-            }
-
-            // 2) 调起系统分享（微信/备忘录等）
-            val send = Intent(Intent.ACTION_SEND).apply {
-                type = "text/plain"
-                putExtra(Intent.EXTRA_SUBJECT, "上课啦调试导出")
-                putExtra(Intent.EXTRA_TEXT, content)
-            }
-            startActivity(Intent.createChooser(send, "导出调试记录"))
-            snack(if (savedPath.isNotEmpty()) "已保存：$savedPath" else "已调起分享")
-        } catch (e: Exception) {
-            snack("导出失败：${e.message}")
-        }
     }
 }

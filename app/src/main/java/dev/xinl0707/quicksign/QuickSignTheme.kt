@@ -18,6 +18,10 @@ internal fun Context.systemNightMode() =
 internal fun Context.themeStyle() = getSharedPreferences("settings", Context.MODE_PRIVATE)
     .getString(ThemePalette.KEY_STYLE, ThemePalette.STYLE_DEFAULT) ?: ThemePalette.STYLE_DEFAULT
 
+internal val ThemePalette.Palette.onAccent: Int
+    get() = if (android.graphics.Color.luminance(accent) > 0.179f)
+        android.graphics.Color.BLACK else android.graphics.Color.WHITE
+
 @Composable
 internal fun QuickSignTheme(content: @Composable () -> Unit) {
     val dark = isSystemInDarkTheme()
@@ -26,7 +30,7 @@ internal fun QuickSignTheme(content: @Composable () -> Unit) {
         val p = ThemePalette.palette(context.themeStyle(), dark)
         val base = if (dark) darkColorScheme() else lightColorScheme()
         base.copy(
-            primary = Color(p.accent), primaryVariant = Color(p.accent),
+            primary = Color(p.accent), onPrimary = Color(p.onAccent), primaryVariant = Color(p.accent),
             background = Color(p.bg), onBackground = Color(p.text),
             surfaceContainer = Color(p.card), onSurfaceContainer = Color(p.text),
             onSurfaceVariantSummary = Color(p.sub), error = Color(p.danger)

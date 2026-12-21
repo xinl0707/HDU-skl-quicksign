@@ -34,7 +34,7 @@ function page(origin = 'https://sso.hdu.edu.cn') {
         location: { origin }, document, window: {}, Event, URL,
         HTMLInputElement: Input, getComputedStyle: () => ({ visibility: 'visible' })
     });
-    return { user, password, button, document, run: () => fill('student', 'sample') };
+    return { user, password, button, document, run: (commit = true) => fill('student', 'sample', commit) };
 }
 
 test('fill first, wait for enabled button, submit once', () => {
@@ -45,6 +45,8 @@ test('fill first, wait for enabled button, submit once', () => {
     p.button.disabled = true;
     assert.equal(p.run(), 'waiting');
     p.button.disabled = false;
+    assert.equal(p.run(false), 'ready');
+    assert.equal(p.button.clicks, 0);
     assert.equal(p.run(), 'submitted');
     p.run();
     assert.equal(p.button.clicks, 1);
@@ -78,7 +80,7 @@ test('captcha, cross-origin form and manual edits prevent submission', () => {
 async function probe(token, replies) {
     const calls = [];
     const ctx = {
-        window: {}, location: { origin: 'https://skl.hdu.edu.cn' },
+        window: {}, URL, location: { origin: 'https://skl.hdu.edu.cn' },
         localStorage: { getItem: () => token }, setTimeout, clearTimeout,
         async fetch(url, options) {
             calls.push(options);
@@ -114,4 +116,56 @@ test('expired session, service errors and HTML are distinct', async () => {
     }
     assert.equal((await probe('', [[503, {}]])).result, 'network');
     assert.equal((await probe('', [[200, '<html>']])).result, 'invalid');
+});
+
+test('an untrusted redirect never leaves the probe', async () => {
+    for (const url of ['http://cas.hdu.edu.cn/', 'https://sso.hdu.edu.cn.example.org/', 'https://guest@sso.hdu.edu.cn/', 'javascript:void(0)']) {
+        assert.equal((await probe('', [[401, { url }]])).result, 'invalid');
+    }
+});
+
+test('a changed session discards the old unauthorized response', async () => {
+    let token = '';
+    let finish;
+    const ctx = {
+        window: {}, URL, location: { origin: 'https://skl.hdu.edu.cn' },
+        localStorage: { getItem: () => token }, setTimeout, clearTimeout,
+        fetch: () => new Promise(resolve => { finish = resolve; })
+    };
+    assert.equal(runInNewContext(session, ctx), 'pending');
+    finish({ status: 401, json: async () => ({ url: 'https://cas.hdu.edu.cn/login' }) });
+    await new Promise(resolve => setImmediate(resolve));
+    token = 'new';
+    assert.equal(runInNewContext(session, ctx), 'pending');
+    finish({ status: 200, json: async () => ({ success: true }) });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(runInNewContext(session, ctx), 'ok');
+});
+
+test('a challenge appearing between preparation and click prevents submission', () => {
+    const p = page();
+    p.run(false);
+    assert.equal(p.run(false), 'ready');
+    p.document.challenge = true;
+    assert.equal(p.run(true), 'challenge');
+    assert.equal(p.button.clicks, 0);
+});
+
+test('a timeout can be consumed without a second in-flight request', () => {
+    let expire;
+    const ctx = {
+        window: {}, URL, location: { origin: 'https://skl.hdu.edu.cn' },
+        localStorage: { getItem: () => '' }, setTimeout: fn => { expire = fn; }, clearTimeout,
+        fetch: () => new Promise(() => {})
+    };
+    assert.equal(runInNewContext(session, ctx), 'pending');
+    expire();
+    assert.equal(runInNewContext(session, ctx), 'timeout');
+});
+
+test('API-level rejection on HTTP 200 still requires authentication', async () => {
+    const url = 'https://sso.hdu.edu.cn/login';
+    const result = await probe('expired', [[200, { code: 401 }], [200, { code: 401, data: { url } }]]);
+    assert.equal(result.result, 'login:' + url);
+    assert.equal(result.calls.length, 2);
 });

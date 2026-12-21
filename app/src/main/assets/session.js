@@ -2,13 +2,20 @@
 (function () {
     if (location.origin !== 'https://skl.hdu.edu.cn') return 'skip';
     var previous = window.__quickSignProbe;
-    if (previous && Date.now() - previous.start < 12000) {
+    // A CAS callback may replace the session while the previous request is in flight.
+    var token = '';
+    try { token = localStorage.getItem('sessionId') || ''; } catch (_) {}
+    if (previous && previous.current() && Date.now() - previous.start < 12000) {
         if (previous.result) delete window.__quickSignProbe;
         return previous.result || 'pending';
     }
-    var state = window.__quickSignProbe = { start: Date.now() };
-    var token = '';
-    try { token = localStorage.getItem('sessionId') || ''; } catch (_) {}
+    var state = window.__quickSignProbe = {
+        start: Date.now(),
+        current: function () {
+            try { return (localStorage.getItem('sessionId') || '') === token; }
+            catch (_) { return !token; }
+        }
+    };
     var controller = typeof AbortController === 'function' ? new AbortController() : null;
     var timeout = setTimeout(function () {
         state.result = 'timeout';
@@ -24,11 +31,17 @@
             if (response.status === 401 && value) return request('');
             if (response.status !== 200 && response.status !== 401) return 'network';
             return response.json().then(function (body) {
-                if (!body || typeof body !== 'object') return 'invalid';
+                if (!body || typeof body !== 'object' || Array.isArray(body)) return 'invalid';
                 var target = body.url || (body.data && body.data.url);
                 if (response.status === 401 || Number(body.code) === 401) {
                     if (value) return request('');
-                    return typeof target === 'string' ? 'login:' + target : 'invalid';
+                    if (typeof target !== 'string') return 'invalid';
+                    try {
+                        var url = new URL(target);
+                        if (url.username || url.password ||
+                            !['https://cas.hdu.edu.cn', 'https://sso.hdu.edu.cn'].includes(url.origin)) return 'invalid';
+                        return 'login:' + url.href;
+                    } catch (_) { return 'invalid'; }
                 }
                 if (body.success === false || Number(body.code) >= 400) return 'invalid';
                 return 'ok';

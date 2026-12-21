@@ -22,7 +22,7 @@ import java.util.Locale
  * 展示单条记录的完整信息：状态横幅 / 课程信息 / 签到信息 / 考勤统计。
  * v3.2.5 起不再展示网页截图（截图功能已整体移除）。
  */
-class SignRecordDetailActivity : Activity() {
+class SignRecordDetailActivity : androidx.activity.ComponentActivity() {
 
     private lateinit var recordStore: SignRecordStore
 
@@ -39,12 +39,6 @@ class SignRecordDetailActivity : Activity() {
     private fun dp(v: Number): Int =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics).toInt()
 
-    /** 状态栏高度（edge-to-edge 下内容需避让，targetSdk 37 强制） */
-    private fun statusBarHeight(): Int {
-        val id = resources.getIdentifier("status_bar_height", "dimen", "android")
-        return if (id > 0) resources.getDimensionPixelSize(id) else dp(24)
-    }
-
     private fun roundedBg(color: Int, radius: Int): android.graphics.drawable.GradientDrawable =
         android.graphics.drawable.GradientDrawable().apply {
             shape = android.graphics.drawable.GradientDrawable.RECTANGLE
@@ -52,8 +46,16 @@ class SignRecordDetailActivity : Activity() {
             setColor(color)
         }
 
+    private val reports = LogExport(this)
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        reports.save(outState)
+        super.onSaveInstanceState(outState)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        reports.restore(savedInstanceState)
         recordStore = SignRecordStore(this)
         try {
             window.statusBarColor = BG
@@ -80,7 +82,7 @@ class SignRecordDetailActivity : Activity() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(BG)
-            setPadding(dp(16), dp(16) + statusBarHeight(), dp(16), dp(10))
+            setPadding(dp(16), dp(12), dp(16), dp(10))
         }
 
         // ========== 顶栏 ==========
@@ -115,7 +117,7 @@ class SignRecordDetailActivity : Activity() {
         // ========== 状态横幅 ==========
         val (statusColor, statusText, statusHint) = when (rec.status) {
             SignRecord.STATUS_SUCCESS -> Triple(ACCENT, "签到成功", "网页已确认本次签到完成")
-            SignRecord.STATUS_INVALID -> Triple(0xFFE5484D.toInt(), "签到码无效", "提交后未跳转结果页，可能为码错误或网络超时")
+            SignRecord.STATUS_INVALID -> Triple(0xFFE5484D.toInt(), "未收到签到确认", "可能是网络延迟或签到码错误，请以学校考勤记录为准")
             else -> Triple(0xFFE59F0B.toInt(), "自动输入失败", "自动填入未获网页确认，请手动输入")
         }
         val banner = LinearLayout(this).apply {
@@ -291,8 +293,13 @@ class SignRecordDetailActivity : Activity() {
         }
 
         // ========== 导出本次签到日志 ==========
-        val exportBtn = button("导出本次签到日志", LIGHT, ACCENT, big = true, radius = 16)
-        exportBtn.setOnClickListener { exportSessionLog(rec) }
+        content.addView(subLine(if (DebugLog.forRecord(rec).size == 1)
+            "原运行日志已不可用，仍可导出签到时间、方式和结果。"
+            else "报告包含签到结果及当时可用的运行日志，不包含截图和语音原文。").apply {
+            setPadding(dp(6), dp(8), dp(6), dp(8))
+        })
+        val exportBtn = button("导出签到报告", ACCENT, 0xFFFFFFFF.toInt(), big = true, radius = 16)
+        exportBtn.setOnClickListener { reports.record(rec) }
         content.addView(exportBtn, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dp(4) })
@@ -306,7 +313,11 @@ class SignRecordDetailActivity : Activity() {
             ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
         ))
 
-        setContentView(root)
+        setContentView(FrameLayout(this).apply {
+            fitsSystemWindows = true
+            setBackgroundColor(BG)
+            addView(root)
+        })
     }
 
     /** 圆角分块卡片（与设置页一致：标题行带主题色条） */
@@ -343,73 +354,11 @@ class SignRecordDetailActivity : Activity() {
         b.text = label
         b.setTextSize(TypedValue.COMPLEX_UNIT_SP, if (big) 15f else 13f)
         b.background = roundedBg(bg, radius)
-        b.setTextColor(fg)
+        b.setTextColor(if (bg == ACCENT) palette.onAccent else fg)
         b.isAllCaps = false
         b.gravity = Gravity.CENTER
         b.minHeight = dp(if (big) 46f else 40f)
         b.setPadding(dp(10), 0, dp(10), 0)
         return b
-    }
-
-    /** 导出「本次打开 App → 本次签到完全成功」的日志：保存到下载目录并调起分享 */
-    private fun exportSessionLog(rec: SignRecord) {
-        val startTs = DebugLog.currentSessionStart()
-        val endTs = if (rec.tsResult > 0) rec.tsResult
-                    else if (rec.tsSubmit > 0) rec.tsSubmit
-                    else System.currentTimeMillis()
-        val logText = if (startTs > 0) DebugLog.dumpFrom(startTs, endTs) else DebugLog.dump()
-        DebugLog.info("详情", "导出本次签到日志（自 ${DebugLog.formatSession(startTs)} 打开 → 签到完成）")
-        try {
-            val sb = StringBuilder()
-            sb.append("上课啦 签到日志导出 ")
-                .append(SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.CHINA).format(Date()))
-                .append("\n")
-            sb.append("范围：自 ${DebugLog.formatSession(startTs)} App 打开，至本次签到完全成功\n")
-            sb.append("========================================\n")
-            sb.append("【运行日志】\n").append(logText)
-            val content = sb.toString()
-
-            var savedPath = ""
-            try {
-                if (Build.VERSION.SDK_INT >= 29) {
-                    val values = android.content.ContentValues().apply {
-                        put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, "signlog_${System.currentTimeMillis()}.txt")
-                        put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "text/plain")
-                        put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, android.os.Environment.DIRECTORY_DOWNLOADS + "/上课啦")
-                        put(android.provider.MediaStore.MediaColumns.IS_PENDING, 1)
-                    }
-                    val uri = contentResolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                    if (uri != null) {
-                        contentResolver.openOutputStream(uri)?.use { it.write(content.toByteArray()) }
-                        values.clear()
-                        values.put(android.provider.MediaStore.MediaColumns.IS_PENDING, 0)
-                        contentResolver.update(uri, values, null, null)
-                        savedPath = "下载/上课啦/signlog_xxx.txt（文件管理器中查看）"
-                    }
-                } else {
-                    val dir = getExternalFilesDir("logs") ?: filesDir
-                    if (!dir.exists()) dir.mkdirs()
-                    val f = java.io.File(dir, "signlog_${System.currentTimeMillis()}.txt")
-                    f.writeText(content)
-                    savedPath = f.absolutePath
-                }
-            } catch (e: Exception) {
-                savedPath = ""
-            }
-
-            val send = Intent(Intent.ACTION_SEND).apply {
-                type = "text/plain"
-                putExtra(Intent.EXTRA_SUBJECT, "上课啦签到日志")
-                putExtra(Intent.EXTRA_TEXT, content)
-            }
-            startActivity(Intent.createChooser(send, "导出本次签到日志"))
-            toast(if (savedPath.isNotEmpty()) "已保存：$savedPath" else "已调起分享")
-        } catch (e: Exception) {
-            toast("导出失败：${e.message}")
-        }
-    }
-
-    private fun toast(msg: String) {
-        android.widget.Toast.makeText(this, msg, android.widget.Toast.LENGTH_SHORT).show()
     }
 }

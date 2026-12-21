@@ -81,7 +81,10 @@ class SignRecordsActivity : ComponentActivity() {
             when {
                 message != null -> TextButton(text = "$message · 刷新", onClick = { refresh++ })
                 list == null -> Text("正在加载…", color = colors.onBackground)
-                list.isEmpty() -> Text("暂无签到记录\n完成一次签到后，记录会自动显示在这里", color = colors.onBackground)
+                list.isEmpty() -> Card(Modifier.fillMaxWidth(), insideMargin = PaddingValues(24.dp)) {
+                    Text("暂无签到记录", fontSize = 19.sp, fontWeight = FontWeight.Bold)
+                    Text("签到后可在这里查看结果和导出报告。", Modifier.padding(top = 8.dp), color = colors.onSurfaceVariantSummary)
+                }
                 else -> LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp),
                     contentPadding = PaddingValues(bottom = 20.dp)) {
                     items(list, key = { it.id }) { record ->
@@ -126,7 +129,7 @@ private fun RecordCard(record: RecordSummary, open: () -> Unit, delete: () -> Un
     val success = record.status == SignRecord.STATUS_SUCCESS
     val status = when (record.status) {
         SignRecord.STATUS_SUCCESS -> "签到成功"
-        SignRecord.STATUS_INVALID -> "码无效"
+        SignRecord.STATUS_INVALID -> "未收到确认"
         else -> "输入失败"
     }
     val method = if (record.method == SignRecord.METHOD_VOICE) "语音签到" else "键盘签到"
