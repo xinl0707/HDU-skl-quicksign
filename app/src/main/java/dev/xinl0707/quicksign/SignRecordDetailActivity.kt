@@ -314,6 +314,7 @@ class SignRecordDetailActivity : androidx.activity.ComponentActivity() {
             fitsSystemWindows = true
             setBackgroundColor(BG)
             addView(root)
+            root.arrive()
         })
     }
 

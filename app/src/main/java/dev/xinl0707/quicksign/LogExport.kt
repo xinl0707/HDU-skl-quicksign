@@ -1,11 +1,9 @@
 package dev.xinl0707.quicksign
 
-import android.app.AlertDialog
 import android.content.ClipData
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
-import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.FileProvider
@@ -23,7 +21,7 @@ internal class LogExport(private val activity: ComponentActivity) {
     private var pending: String? = null
     private var busy = false
 
-    private fun notifyUser(text: String) = Toast.makeText(activity, text, Toast.LENGTH_LONG).show()
+    private fun notifyUser(text: String) = activity.notice(text)
 
     private fun picker(mime: String) = activity.registerForActivityResult(
         ActivityResultContracts.CreateDocument(mime)
@@ -61,15 +59,16 @@ internal class LogExport(private val activity: ComponentActivity) {
             sessions.reversed().mapIndexed { i, t ->
                 (if (i == 0) "最近一次" else "启动记录") + " · " + DebugLog.time(t).take(19)
             }
-        AlertDialog.Builder(activity).setTitle("选择日志范围")
-            .setItems(labels.toTypedArray()) { _, i ->
+        activity.sheet("选择日志范围", choices = labels.mapIndexed { i, label ->
+            label to {
                 val events = if (i < 2) DebugLog.snapshot(loginOnly = i == 0) else {
                     val index = sessions.size - (i - 1)
                     val until = sessions.getOrNull(index + 1)?.minus(1) ?: Long.MAX_VALUE
                     DebugLog.snapshot(sessions[index], until)
                 }
                 show(LogReport(labels[i], events))
-            }.setNegativeButton("取消", null).show()
+            }
+        })
     }
 
     fun record(rec: SignRecord) {
@@ -80,14 +79,16 @@ internal class LogExport(private val activity: ComponentActivity) {
     private fun show(report: LogReport) {
         if (report.events.isEmpty()) return notifyUser("所选范围没有日志，请先复现问题再导出")
         val formats = arrayOf("TXT · 适合阅读和反馈", "CSV · 适合表格筛选")
-        var csv = false
-        AlertDialog.Builder(activity)
-            .setTitle("${report.scope}\n${report.events.size} 条 · 请选择格式")
-            .setSingleChoiceItems(formats, 0) { _, i -> csv = i == 1 }
-            .setNegativeButton("取消", null)
-            .setNeutralButton("分享文件") { _, _ -> prepare(report, csv, true) }
-            .setPositiveButton("另存为") { _, _ -> prepare(report, csv, false) }
-            .show()
+        activity.sheet("导出日志", "${report.scope} · ${report.events.size} 条", choices =
+            formats.mapIndexed { index, format ->
+                format to {
+                    activity.sheet("保存或分享", format, primary = "另存为",
+                        choices = listOf("分享文件" to { prepare(report, index == 1, true) })) {
+                        prepare(report, index == 1, false)
+                    }
+                    Unit
+                }
+            })
     }
 
     private fun prepare(report: LogReport, csv: Boolean, share: Boolean) {

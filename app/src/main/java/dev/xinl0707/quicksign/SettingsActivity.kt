@@ -28,17 +28,18 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.HorizontalScrollView
 import android.widget.TextView
 
 /**
  * 设置页 v4.0（账号与安全 / 签到与语音 / 课表 / 外观 / 运行与诊断 / 关于应用）。
  * 设计语言：iOS 式分组 + Tesla 式克制深色 + 主题色只出现在该出现的地方。
- * 交互约定：Switch 替代 CheckBox、底部浮层替代 Toast、居中警示卡处理失败、
+ * 交互约定：Switch 替代 CheckBox、底部浮层替代 Toast、底部提示卡处理失败、
  * 自绘弹层替代系统 AlertDialog、主题卡/开关带轻震动反馈、高级配置默认折叠。
  */
 class SettingsActivity : ComponentActivity() {
 
-    private var firstRun = false   // 首次设置仅在明确保存时写入账号
+    private var section = 0
     private lateinit var credStore: CredentialStore
     private lateinit var userInput: EditText
     private lateinit var passInput: EditText
@@ -48,7 +49,6 @@ class SettingsActivity : ComponentActivity() {
     private lateinit var scheduleStatusText: TextView
     private lateinit var logText: TextView
     private lateinit var rootFrame: FrameLayout
-    private var snackBar: View? = null
 
     private val handler = Handler(Looper.getMainLooper())
     private var icsPickRequested = false   // 防止系统文件选择器返回时 activity 已重建导致重复读取
@@ -151,17 +151,19 @@ class SettingsActivity : ComponentActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         reports.save(outState)
+        outState.putInt("section", section)
         super.onSaveInstanceState(outState)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         reports.restore(savedInstanceState)
+        section = savedInstanceState?.getInt("section")?.coerceIn(0,4) ?: 0
         credStore = CredentialStore(this)
         buildUi()
         onBackPressedDispatcher.addCallback(this) {
-            if (firstRun) finish()
-            else closeSettings()
+            closeSettings()
+
         }
     }
 
@@ -170,12 +172,9 @@ class SettingsActivity : ComponentActivity() {
             finish()
             return
         }
-        android.app.AlertDialog.Builder(this)
-            .setTitle("账号信息尚未填完")
-            .setMessage("学号和密码需要一起保存。现在返回会保留原来的账号。")
-            .setNegativeButton("继续填写", null)
-            .setPositiveButton("放弃修改") { _, _ -> finish() }
-            .show()
+        sheet("账号信息尚未填完", "学号和密码需要一起保存。放弃修改将保留原账号。",
+            primary = "放弃修改", cancel = "继续填写", destructive = true) { finish() }
+
     }
 
     override fun onDestroy() {
@@ -279,191 +278,17 @@ class SettingsActivity : ComponentActivity() {
         ).apply { bottomMargin = dp(6) })
     }
 
-    // ---------------------------------------------------------------- 弹层系统（替代 Toast / AlertDialog）
-
-    /** 底部浮层提示（成功/普通信息）：上滑淡入，2.2s 后自动下滑消失 */
-    private fun snack(msg: String) {
-        snackBar?.let { rootFrame.removeView(it) }
-        val bar = TextView(this).apply {
-            text = msg
-            textSize = 14f
-            setTextColor(0xFFFFFFFF.toInt())
-            gravity = Gravity.CENTER
-            background = roundedBg(0xE6323A3F.toInt(), 16)
-            setPadding(dp(18), dp(12), dp(18), dp(12))
-        }
-        val lp = FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-            Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-        )
-        lp.leftMargin = dp(20); lp.rightMargin = dp(20); lp.bottomMargin = dp(24)
-        rootFrame.addView(bar, lp)
-        bar.alpha = 0f
-        bar.translationY = dp(40).toFloat()
-        bar.animate().alpha(1f).translationY(0f).setDuration(200)
-            .setInterpolator(DecelerateInterpolator()).start()
-        bar.postDelayed({
-            bar.animate().alpha(0f).translationY(dp(40).toFloat()).setDuration(200)
-                .withEndAction { rootFrame.removeView(bar) }.start()
-        }, 2200)
-        snackBar = bar
-    }
-
-    /** 居中警示卡（失败/需确认场景）：半透明遮罩 + 圆角卡，点按钮关闭 */
+    private fun snack(msg: String) = notice(msg)
     private fun warn(title: String, msg: String) {
-        val mask = View(this).apply { setBackgroundColor(0x66000000.toInt()) }
-        val card = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            background = roundedBg(CARD, 20)
-            setPadding(dp(24), dp(20), dp(24), dp(18))
-        }
-        card.addView(label(title, 17f, TEXT).apply { setTypeface(android.graphics.Typeface.DEFAULT_BOLD) })
-        card.addView(label(msg, 14f, TEXT).apply { setLineSpacing(1.2f, 1.0f) }, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply { topMargin = dp(10) })
-        val ok = button("知道了", ACCENT, 0xFFFFFFFF.toInt(), radius = 16)
-        ok.setOnClickListener { rootFrame.removeView(mask); rootFrame.removeView(card) }
-        card.addView(ok, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, dp(44)
-        ).apply { topMargin = dp(16) })
-        rootFrame.addView(mask, FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-        rootFrame.addView(card, FrameLayout.LayoutParams(
-            resources.displayMetrics.widthPixels - dp(56), ViewGroup.LayoutParams.WRAP_CONTENT,
-            Gravity.CENTER
-        ))
-        card.alpha = 0f; card.scaleX = 0.94f; card.scaleY = 0.94f
-        card.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(220).start()
+        sheet(title, msg, primary = "知道了", cancel = null)
     }
-
-    /** 自绘菜单弹层（居中卡片 + 条目行，替代 AlertDialog items） */
     private fun sheetMenu(title: String, items: List<Pair<String, () -> Unit>>) {
-        val mask = View(this).apply { setBackgroundColor(0x66000000.toInt()) }
-        val card = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = roundedBg(CARD, 20)
-            setPadding(dp(10), dp(12), dp(10), dp(10))
-        }
-        card.addView(label(title, 16f, TEXT).apply {
-            gravity = Gravity.CENTER
-            setTypeface(android.graphics.Typeface.DEFAULT_BOLD)
-            setPadding(dp(0), dp(6), dp(0), dp(8))
-        })
-        for ((i, item) in items.withIndex()) {
-            val it = TextView(this).apply {
-                text = item.first
-                textSize = 15f
-                setTextColor(TEXT)
-                gravity = Gravity.CENTER
-                background = roundedBg(0x00000000.toInt(), 12)
-                minHeight = dp(46)
-                isClickable = true
-                if (i > 0) elevation = 0f
-            }
-            it.setOnClickListener {
-                rootFrame.removeView(mask); rootFrame.removeView(card)
-                item.second()
-            }
-            card.addView(it, LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { if (i > 0) topMargin = dp(4) })
-        }
-        val cancel = TextView(this).apply {
-            text = "取消"
-            textSize = 15f
-            setTextColor(SUB)
-            gravity = Gravity.CENTER
-            minHeight = dp(44)
-            isClickable = true
-        }
-        cancel.setOnClickListener { rootFrame.removeView(mask); rootFrame.removeView(card) }
-        card.addView(cancel, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply { topMargin = dp(6) })
-        rootFrame.addView(mask, FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-        rootFrame.addView(card, FrameLayout.LayoutParams(
-            resources.displayMetrics.widthPixels - dp(56), ViewGroup.LayoutParams.WRAP_CONTENT,
-            Gravity.CENTER
-        ))
-        card.alpha = 0f; card.scaleX = 0.94f; card.scaleY = 0.94f
-        card.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(220).start()
+        sheet(title, choices = items)
     }
-
-    /** 帮助弹层（ⓘ 说明） */
-    private fun help(title: String, text: String) {
-        val mask = View(this).apply { setBackgroundColor(0x66000000.toInt()) }
-        val card = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = roundedBg(CARD, 20)
-            setPadding(dp(22), dp(18), dp(22), dp(16))
-        }
-        card.addView(label(title, 16f, TEXT).apply { setTypeface(android.graphics.Typeface.DEFAULT_BOLD) })
-        card.addView(label(text, 13f, SUB).apply { setLineSpacing(1.25f, 1.0f) }, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply { topMargin = dp(8) })
-        val ok = button("知道了", LIGHT, ACCENT, radius = 16)
-        ok.setOnClickListener { rootFrame.removeView(mask); rootFrame.removeView(card) }
-        card.addView(ok, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, dp(42)
-        ).apply { topMargin = dp(14) })
-        rootFrame.addView(mask, FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-        rootFrame.addView(card, FrameLayout.LayoutParams(
-            resources.displayMetrics.widthPixels - dp(56), ViewGroup.LayoutParams.WRAP_CONTENT,
-            Gravity.CENTER
-        ))
-        card.alpha = 0f; card.scaleX = 0.94f; card.scaleY = 0.94f
-        card.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(220).start()
-    }
-
-    /** 免责声明全文弹层（Markdown 渲染 + 可滚动） */
+    private fun help(title: String, text: String) = warn(title, text)
     private fun showDisclaimer() {
-        val mask = View(this).apply { setBackgroundColor(0x66000000.toInt()) }
-        val card = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = roundedBg(CARD, 20)
-            setPadding(dp(22), dp(18), dp(22), dp(16))
-        }
-        card.addView(label("免责声明", 17f, TEXT).apply {
-            gravity = Gravity.CENTER
-            setTypeface(android.graphics.Typeface.DEFAULT_BOLD)
-        })
-        // 免责声明正文：外层 ScrollView 承载滚动（自带 fling 惯性，松手后继续滚动），
-        // 不再用 TextView 的 ScrollingMovementMethod 内滚（那种"滑多少动多少"没有惯性，非常卡手）
-        val bodyScroll = ScrollView(this).apply {
-            isFillViewport = true
-            isVerticalScrollBarEnabled = true
-            isScrollbarFadingEnabled = false
-            setBackgroundColor(android.graphics.Color.TRANSPARENT)
-        }
-        val body = TextView(this).apply {
-            text = Markdown.toSpanned(Disclaimer.TEXT_TEMPLATE.replace("__VER__", appVersion()))
-            textSize = 13f
-            setTextColor(TEXT)
-            setLineSpacing(1.3f, 1.0f)
-        }
-        bodyScroll.addView(body, ViewGroup.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-        ))
-        val maxH = (resources.displayMetrics.heightPixels * 0.52f).toInt()
-        card.addView(bodyScroll, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, maxH
-        ).apply { topMargin = dp(10) })
-        val close = button("关闭", ACCENT, 0xFFFFFFFF.toInt(), radius = 16)
-        close.setOnClickListener { rootFrame.removeView(mask); rootFrame.removeView(card) }
-        card.addView(close, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, dp(44)
-        ).apply { topMargin = dp(12) })
-        rootFrame.addView(mask, FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-        rootFrame.addView(card, FrameLayout.LayoutParams(
-            resources.displayMetrics.widthPixels - dp(40), ViewGroup.LayoutParams.WRAP_CONTENT,
-            Gravity.CENTER
-        ))
-        card.alpha = 0f; card.scaleX = 0.94f; card.scaleY = 0.94f
-        card.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(220).start()
+        sheet("免责声明", Markdown.toSpanned(Disclaimer.TEXT_TEMPLATE.replace("__VER__", appVersion())),
+            primary = "关闭", cancel = null)
     }
 
     private fun appVersion(): String =
@@ -472,8 +297,8 @@ class SettingsActivity : ComponentActivity() {
     // ---------------------------------------------------------------- 页面构建
 
     private fun buildUi() {
-        firstRun = intent.getBooleanExtra("first_run", false)
-        DebugLog.info("设置", "打开设置页（${if (firstRun) "首次引导模式" else "常规模式"}）")
+        DebugLog.info("设置", "打开设置页")
+
         // 状态栏/导航栏配色跟随主题风格，内容避开系统栏（edge-to-edge 适配）
         styleSystemBars(isNight)
 
@@ -489,15 +314,15 @@ class SettingsActivity : ComponentActivity() {
             setPadding(dp(16), dp(12), dp(16), dp(32))
         }
         scroll.addView(root)
-        rootFrame.addView(scroll, FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        val frame = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        rootFrame.addView(frame, FrameLayout.LayoutParams(-1, -1))
 
-        // ---------- 大标题行：返回胶囊 + 「设置」28sp 粗 + 首次引导时右侧保存 ----------
+        // Fixed header above the settings navigation.
         val titleRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        if (!firstRun) {
+        run {
             val backBtn = TextView(this).apply {
                 text = "‹"
                 contentDescription = "返回签到页"
@@ -511,24 +336,19 @@ class SettingsActivity : ComponentActivity() {
             backBtn.setOnClickListener { closeSettings() }
             titleRow.addView(backBtn, LinearLayout.LayoutParams(dp(48), dp(48)))
         }
-        titleRow.addView(label(if (firstRun) "首次设置" else "设置", 25f, TEXT).apply {
+        titleRow.addView(label("设置", 26f, TEXT).apply {
             gravity = Gravity.CENTER_VERTICAL
             setTypeface(android.graphics.Typeface.DEFAULT_BOLD)
             setPadding(dp(12), 0, 0, 0)
         }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        if (firstRun) {
-            val saveTop = button("保存", ACCENT, 0xFFFFFFFF.toInt(), radius = 16)
-            saveTop.setOnClickListener { save() }
-            titleRow.addView(saveTop, LinearLayout.LayoutParams(dp(76), dp(48)))
-        }
-        root.addView(titleRow, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply { bottomMargin = dp(6) })
+        titleRow.addView(label("自动保存", 13f, SUB))
+        titleRow.setPadding(dp(18), dp(10), dp(20), dp(10))
+        frame.addView(titleRow)
 
         // ========== 账号与安全 ==========
         val accountBlock = block("账号与安全")
-        accountBlock.addView(label(if (firstRun) "填写数字杭电账号后，点右上角保存。返回上一步可选择网页登录。"
-            else "完整的账号和密码会自动保存在本机。更换学号后需重新输入密码。", 13f, SUB).apply {
+        accountBlock.addView(label("学号与密码填完整后自动加密保存在本机。更换学号时需重新输入密码。", 13f, SUB).apply {
+
             setLineSpacing(0f, 1.15f)
             setPadding(0, 0, 0, dp(12))
         })
@@ -575,20 +395,18 @@ class SettingsActivity : ComponentActivity() {
         accountBlock.addView(switchRow("自动登录", "会话过期时自动填写并提交一次，验证码需手动完成", credStore.autoLogin()) { credStore.setAutoLogin(it) },
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
                 .apply { topMargin = dp(6) })
-        if (!firstRun) {
+        run {
             accountBlock.addView(linkRow("重新登录", "清除本应用网页会话，保留已保存的账号和签到记录") {
                 if (accountDirty && (userInput.text.isBlank() || passInput.text.isEmpty())) {
                     snack("请先填写完整的学号和密码。")
                     return@linkRow
                 }
-                android.app.AlertDialog.Builder(this)
-                    .setTitle("重新登录数字杭电？")
-                    .setMessage("将清除本应用 WebView 的 Cookie 和网页存储。下次打开签到页时重新认证。")
-                    .setNegativeButton("取消", null)
-                    .setPositiveButton("重新登录") { _, _ ->
+                sheet("重新登录数字杭电？", "将清除本应用的网页会话，下次进入签到页时重新认证。已保存的账号和记录不受影响。",
+                    primary = "重新登录") {
+
                         credStore.setSessionReset(true)
                         finish()
-                    }.show()
+                    }
             })
         }
         root.addView(accountBlock, LinearLayout.LayoutParams(
@@ -716,7 +534,8 @@ class SettingsActivity : ComponentActivity() {
                 }
                 val s = styles[i]
                 val sel = s == cur
-                val accent = ThemePalette.palette(s, isNight).accent
+                val style = ThemePalette.palette(s, isNight)
+                val accent = style.accent
                 val card = LinearLayout(this@SettingsActivity).apply {
                     orientation = LinearLayout.VERTICAL
                     gravity = Gravity.CENTER
@@ -726,9 +545,9 @@ class SettingsActivity : ComponentActivity() {
                     isClickable = true
                 }
                 card.addView(View(this@SettingsActivity).apply {
-                    background = roundedBg(if (sel) 0xFFFFFFFF.toInt() else accent, 100)
+                    background = roundedBg(if (sel) style.onAccent else accent, 100)
                 }, LinearLayout.LayoutParams(dp(32), dp(32)))
-                card.addView(label(ThemePalette.styleLabel(s), 11f, if (sel) 0xFFFFFFFF.toInt() else TEXT).apply {
+                card.addView(label(ThemePalette.styleLabel(s), 11f, if (sel) style.onAccent else TEXT).apply {
                     gravity = Gravity.CENTER
                     setPadding(dp(0), dp(6), dp(0), dp(0))
                     setSingleLine(true)
@@ -738,10 +557,11 @@ class SettingsActivity : ComponentActivity() {
                 card.setOnClickListener {
                     vibrate()
                     getSharedPreferences("settings", MODE_PRIVATE).edit()
-                        .putString(ThemePalette.KEY_STYLE, s).commit()
+                        .putString(ThemePalette.KEY_STYLE, s).apply()
                     DebugLog.info("设置", "切换主题风格为「${ThemePalette.styleLabel(s)}」（返回主界面后生效）")
                     snack("已切换「${ThemePalette.styleLabel(s)}」，返回主界面后生效")
                     buildStyleGrid()
+                    gridContainer.arrive()
                 }
                 val row = gridRows.last()
                 val lp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
@@ -778,7 +598,7 @@ class SettingsActivity : ComponentActivity() {
         })
         aboutBlock.addView(switchRow("实时预览", "显示最近 150 条，不影响记录和导出", credStore.debugEnabled()) { checked ->
             credStore.setDebugEnabled(checked)
-            logText.visibility = if (checked) View.VISIBLE else View.GONE
+            logText.reveal(checked)
         }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         // 日志区：等宽字体 + 等级着色（I 信息青 / W 警告黄 / E 错误红）
         logText = TextView(this).apply {
@@ -812,15 +632,12 @@ class SettingsActivity : ComponentActivity() {
             isClickable = true
         }
         clearBtn.setOnClickListener {
-            android.app.AlertDialog.Builder(this)
-                .setTitle("清空运行日志？")
-                .setMessage("清空后无法恢复。已保存的签到记录和导出文件不受影响。")
-                .setNegativeButton("取消", null)
-                .setPositiveButton("清空") { _, _ ->
+            sheet("清空运行日志？", "清空后无法恢复。签到记录和已导出的文件不受影响。", primary = "清空日志", destructive = true) {
+
                     DebugLog.clear()
                     logText.text = ""
                     snack("运行日志已清空")
-                }.show()
+                }
         }
         clearRow.addView(clearBtn, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
@@ -845,7 +662,7 @@ class SettingsActivity : ComponentActivity() {
                 "签到码无效弹窗" to { launchTest("invalid") },
                 "结果等待转圈" to { launchTest("waiting") },
                 "底部浮层提示（本页演示）" to { snack("这是底部浮层示例，2 秒后自动消失") },
-                "居中警示卡（本页演示）" to { warn("居中警示卡示例", "失败或需确认的场景使用这种卡片，需手动点「知道了」关闭。") }
+                "底部提示卡（本页演示）" to { warn("底部提示卡示例", "失败或需确认的场景使用这种卡片，需手动点「知道了」关闭。") }
             ))
         }
         btnRow.addView(testBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
@@ -879,6 +696,73 @@ class SettingsActivity : ComponentActivity() {
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
         ))
 
+        // Keep input views alive while switching sections, including unfinished edits.
+        val groups = listOf(listOf(accountBlock), listOf(voiceBlock), listOf(scheduleBlock),
+            listOf(styleBlock), listOf(aboutBlock, appInfo))
+        val labels = listOf("账号", "签到", "课表", "外观", "更多")
+        val wide = resources.configuration.screenWidthDp >= 680
+        val split = LinearLayout(this).apply { orientation = if (wide) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL }
+        frame.addView(split, LinearLayout.LayoutParams(-1, 0, 1f))
+        val track = FrameLayout(this).apply { background = roundedBg(CARD, 22) }
+        val rail = LinearLayout(this).apply {
+            orientation = if (wide) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+        }
+        val marker = View(this).apply { background = roundedBg(ACCENT, 18) }
+        track.addView(marker, FrameLayout.LayoutParams(0, 0))
+        track.addView(rail, FrameLayout.LayoutParams(-1, -2))
+        val nav = if (wide) ScrollView(this).apply { addView(track) }
+            else HorizontalScrollView(this).apply {
+                isFillViewport = true
+                isHorizontalScrollBarEnabled = false
+                addView(track)
+            }
+        split.addView(nav, LinearLayout.LayoutParams(if (wide) dp(138) else -1, if (wide) -1 else -2).apply {
+            setMargins(dp(16), dp(4), if (wide) 0 else dp(16), dp(4))
+        })
+        split.addView(scroll, if (wide) LinearLayout.LayoutParams(0, -1, 1f) else LinearLayout.LayoutParams(-1, 0, 1f))
+        val offsets = IntArray(groups.size)
+        val tabs = labels.map { name ->
+            label(name, 15f, TEXT).apply {
+                gravity = Gravity.CENTER
+                minHeight = dp(48)
+                setPadding(dp(13), dp(8), dp(13), dp(8))
+                setTypeface(android.graphics.Typeface.DEFAULT_BOLD)
+                isFocusable = true
+                rail.addView(this, if (wide) LinearLayout.LayoutParams(-1, -2) else LinearLayout.LayoutParams(-2, -2, 1f))
+            }
+        }
+        fun position(animated: Boolean) {
+            val tab = tabs[section]
+            marker.layoutParams = FrameLayout.LayoutParams(tab.width, tab.height)
+            marker.animate().cancel()
+            if (animated) marker.animate().x(tab.x).y(tab.y).setDuration(240).setInterpolator(easeOut).start()
+            else { marker.x = tab.x; marker.y = tab.y }
+            if (nav is HorizontalScrollView) nav.smoothScrollTo(tab.left + (tab.width - nav.width) / 2, 0)
+        }
+        fun select(index: Int, animate: Boolean) {
+            val old = section
+            if (animate && old == index) { scroll.smoothScrollTo(0, 0); return }
+            offsets[old] = scroll.scrollY
+            section = index
+            currentFocus?.let {
+                getSystemService(android.view.inputmethod.InputMethodManager::class.java).hideSoftInputFromWindow(it.windowToken, 0)
+                it.clearFocus()
+            }
+            groups.forEachIndexed { i, views ->
+                views.forEach { it.visibility = if (i == index) View.VISIBLE else View.GONE }
+                tabs[i].isSelected = i == index
+                tabs[i].setTextColor(if (i == index) palette.onAccent else SUB)
+            }
+            if (animate) {
+                position(true)
+                root.arrive(if (index > old) 1 else -1)
+            }
+            scroll.post { if (section == index) scroll.scrollTo(0, offsets[index]) }
+        }
+        tabs.forEachIndexed { i, tab -> tab.setOnClickListener { select(i, true) } }
+        rail.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> position(false) }
+        select(section, false)
         setContentView(rootFrame)
 
         // 日志定时刷新（1 秒）：内容未变化不重设（避免打断用户正在滚动查看的位置）
@@ -953,14 +837,11 @@ class SettingsActivity : ComponentActivity() {
             expanded = !expanded
             vibrate()
             arrow.animate().rotation(if (expanded) 90f else 0f).setDuration(180).start()
-            if (expanded) {
-                bodyBox.visibility = View.VISIBLE
-                bodyBox.alpha = 0f
-                bodyBox.animate().alpha(1f).setDuration(220).start()
-            } else {
-                bodyBox.animate().alpha(0f).setDuration(180)
-                    .withEndAction { bodyBox.visibility = View.GONE }.start()
-            }
+            android.transition.TransitionManager.beginDelayedTransition(
+                outer.parent as? ViewGroup ?: outer,
+                android.transition.AutoTransition().apply { duration = 95; interpolator = easeOut }
+            )
+            bodyBox.visibility = if (expanded) View.VISIBLE else View.GONE
         }
         outer.addView(header)
         outer.addView(bodyBox, LinearLayout.LayoutParams(
@@ -997,9 +878,9 @@ class SettingsActivity : ComponentActivity() {
     private var voiceDirty = false
     private val credSaveRunnable = Runnable { saveChanges() }
 
-    private fun saveChanges(confirm: Boolean = false) {
+    private fun saveChanges() {
         handler.removeCallbacks(credSaveRunnable)
-        if (accountDirty && (!firstRun || confirm)) {
+        if (accountDirty) {
             val user = userInput.text.toString().trim()
             val password = passInput.text.toString()
             if (user.isNotEmpty() && password.isNotEmpty()) {
@@ -1042,19 +923,4 @@ class SettingsActivity : ComponentActivity() {
         })
     }
 
-    /** 保存全部设置；close=true 时保存后直接返回主界面 */
-    private fun save(close: Boolean = true): Boolean {
-        val u = userInput.text.toString().trim()
-        val p = passInput.text.toString()
-        if (u.isEmpty() || p.isEmpty()) {
-            warn("无法保存", "学号和密码不能为空")
-            return false
-        }
-        saveChanges(confirm = true)
-        if (firstRun) credStore.setGuide(null)
-        DebugLog.info("设置", "保存设置（自动登录=${credStore.autoLogin()}，自动监听=${credStore.autoListen()}）")
-        snack("设置已保存")
-        if (close) finish()
-        return true
-    }
 }

@@ -15,7 +15,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
 import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextButton
@@ -42,7 +41,6 @@ class SignRecordsActivity : ComponentActivity() {
     @Composable
     private fun RecordsScreen(open: (Long) -> Unit) {
         var records by remember { mutableStateOf<List<RecordSummary>?>(null) }
-        var pending by remember { mutableStateOf<RecordSummary?>(null) }
         var deleting by remember { mutableStateOf<Long?>(null) }
         var error by remember { mutableStateOf<String?>(null) }
         var refresh by remember { mutableIntStateOf(0) }
@@ -81,30 +79,19 @@ class SignRecordsActivity : ComponentActivity() {
                 else -> LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp),
                     contentPadding = PaddingValues(bottom = 20.dp)) {
                     items(list, key = { it.id }) { record ->
-                        RecordCard(record, { open(record.id) }) {
-                            if (deleting == null) pending = record
-                        }
+                        Box(Modifier.animateItem()) { RecordCard(record, { open(record.id) }) {
+                            if (deleting == null) sheet("删除这条签到记录？",
+                                "${record.title} · ${resultTime.format(Instant.ofEpochMilli(record.tsResult))}\n删除后无法恢复。",
+                                primary = "删除记录", destructive = true) {
+                                deleting = record.id
+                                refresh++
+                            }
+                        } }
                     }
                 }
             }
         }
-        pending?.let { record ->
-            Dialog(onDismissRequest = { pending = null }) {
-                Card(insideMargin = PaddingValues(20.dp)) {
-                    Text("删除这条签到记录？", fontSize = 19.sp, fontWeight = FontWeight.Bold)
-                    Text("${record.title} · ${record.code.ifEmpty { "—" }}\n${resultTime.format(Instant.ofEpochMilli(record.tsResult))}\n删除后不可恢复。",
-                        Modifier.padding(vertical = 16.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        TextButton(text = "取消", onClick = { pending = null })
-                        TextButton(text = "删除", onClick = {
-                            pending = null
-                            deleting = record.id
-                            refresh++
-                        })
-                    }
-                }
-            }
-        }
+
     }
 }
 

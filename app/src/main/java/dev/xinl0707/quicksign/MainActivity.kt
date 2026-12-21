@@ -47,7 +47,6 @@ import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
-import android.widget.Toast
 import org.json.JSONObject
 import org.json.JSONTokener
 
@@ -143,15 +142,13 @@ class MainActivity : ComponentActivity() {
     private var updateBadge: TextView? = null    // 设置旁的更新提示徽标
     private var updateInfo: UpdateInfo? = null   // 检测到的新版本信息
     private var updateChecked = false            // 本次启动是否已检查过（避免 onResume 重复检查）
-    private var updateOverlay: FrameLayout? = null   // 更新日志自绘弹窗
-    private var updateOverlayLog: TextView? = null   // 弹窗内更新日志（Markdown 渲染）
     // 首次启动引导（免责声明 + 权限 + 进设置），同意一次后不再弹出
     private var guideOverlay: FrameLayout? = null
     private val guideLocation = androidx.compose.runtime.mutableStateOf(false)
     private val guideMic = androidx.compose.runtime.mutableStateOf(false)
 
     // 签到码无效弹窗：3 秒未跳 detail 弹出（非 toast），后台继续检测 3 秒缓冲，缓冲内成功则切签到成功
-    private var invalidOverlay: FrameLayout? = null
+    private var invalidOverlay: android.app.Dialog? = null
     private var invalidShown = false
     // 内嵌启动层：品牌色开屏，期间后台并行加载网页/探测登录（不纯等待）
     private lateinit var splashLayer: FrameLayout
@@ -159,6 +156,7 @@ class MainActivity : ComponentActivity() {
     // 签到键盘：签到页加载完成（signReady）前隐藏，显示"加载中"；就绪后才展示
     private var panelKeyGrid: GridLayout? = null
     // 加载动画：键盘未就绪（signReady=false）时显示转圈，就绪后隐藏
+    private lateinit var pageProgress: ProgressBar
     private var loadingBar: ProgressBar? = null
     // 定位中加载动画：签到页就绪但定位未拿到时，状态栏显示小转圈
     private var locLoadingBar: ProgressBar? = null
@@ -228,7 +226,7 @@ class MainActivity : ComponentActivity() {
         onBackPressedDispatcher.addCallback(this) {
             when {
                 signResultShown -> dismissSignResultOverlay()
-                invalidOverlay?.visibility == View.VISIBLE -> dismissInvalidOverlay()
+                invalidOverlay?.isShowing == true -> dismissInvalidOverlay()
                 !signPanelShown && ::webView.isInitialized && webView.canGoBack() &&
                     !LoginSession.isAuth(webView.url) -> webView.goBack()
                 !signPanelShown && ::webView.isInitialized -> showSignPanel()
@@ -507,9 +505,13 @@ class MainActivity : ComponentActivity() {
         ).apply { rightMargin = dp(8) })
         titleBar.addView(settingsBtn, LinearLayout.LayoutParams(dp(64), dp(48)))
         root.addView(titleBar)
-        // 标题栏下 1dp 主题色分隔线（页面结构更明确）
-        root.addView(View(this).apply { background = roundedBg(HAIRLINE, 1) },
-            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 1))
+        pageProgress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            isIndeterminate = false
+            progressTintList = android.content.res.ColorStateList.valueOf(ACCENT)
+            progressBackgroundTintList = android.content.res.ColorStateList.valueOf(HAIRLINE)
+            alpha = 0f
+        }
+        root.addView(pageProgress, LinearLayout.LayoutParams(-1, dp(3)))
 
         // 原生签到面板：默认显示（网页隐藏后台加载），内置数字键盘直接输码；
         // 输满 4 位自动注入并切回网页显示结果；需要看网页时点「查看网页」
@@ -985,72 +987,6 @@ class MainActivity : ComponentActivity() {
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
         ))
 
-        // 签到码无效弹窗（类似输入成功的大数字弹窗样式，非 toast）：
-        // 输码后 3 秒 URL 未跳 detail 弹出，显示"签到码无效"+ 小字"或网络超时"，点「重新输入」关闭重输
-        invalidOverlay = FrameLayout(this).apply {
-            visibility = View.GONE
-            setBackgroundColor(0x66000000.toInt())   // 半透明遮罩
-        }
-        val invalidCard = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            background = roundedBg(CARD, 30)
-            setPadding(dp(24), dp(26), dp(24), dp(24))
-        }
-        // 警示图标：圆形警示色底 + 白色感叹号（比纯文字更有辨识度）
-        invalidCard.addView(TextView(this).apply {
-            text = "!"
-            textSize = 34f
-            gravity = Gravity.CENTER
-            setTextColor(0xFFFFFFFF.toInt())
-            setTypeface(android.graphics.Typeface.DEFAULT_BOLD)
-            background = roundedBg(DANGER, 100)
-        }, LinearLayout.LayoutParams(dp(56), dp(56)))
-        invalidCard.addView(TextView(this).apply {
-            text = "未收到签到确认"
-            textSize = 25f
-            maxLines = 2
-            gravity = Gravity.CENTER
-            setTextColor(DANGER)
-            setTypeface(android.graphics.Typeface.DEFAULT_BOLD)
-            setPadding(dp(0), dp(18), dp(0), dp(0))
-        }, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        ))
-        invalidCard.addView(TextView(this).apply {
-            text = "可能是网络延迟或签到码有误。请先查看网页结果，再决定是否重新输入。"
-            textSize = 14f
-            gravity = Gravity.CENTER
-            setTextColor(SUB)
-            setPadding(dp(0), dp(10), dp(0), dp(0))
-        }, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        ))
-        val inspect = button("查看网页结果", LIGHT, ACCENT, big = true)
-        inspect.setOnClickListener {
-            dismissInvalidOverlay()
-            showWebOnly()
-        }
-        invalidCard.addView(inspect, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(18) })
-        val retryBtn = button("重新输入", ACCENT, 0xFFFFFFFF.toInt(), big = true, radius = 18)
-        retryBtn.setOnClickListener {
-            dismissInvalidOverlay()
-            if (LoginSession.isSite(webView.url) && webView.url?.contains("#/sign/in/detail") == true) {
-                prevSigned = false
-                statusText.text = "正在重新打开签到页…"
-                webView.loadUrl(SignInjector.HOME_URL)
-            }
-        }
-        invalidCard.addView(retryBtn, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { topMargin = dp(8) })
-        invalidOverlay?.addView(ScrollView(this).apply { addView(invalidCard) }, FrameLayout.LayoutParams(
-            minOf(resources.displayMetrics.widthPixels - dp(36), dp(390)), -2, Gravity.CENTER
-        ))
-        rootFrame.addView(invalidOverlay, FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
-        ))
-
         // 彩带层最后 addView：盖在所有浮层（大数字/覆盖页/无效弹窗）之上，纯装饰不拦截点击
         buildConfettiLayer()
 
@@ -1224,7 +1160,10 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun closeGuide() {
-        guideOverlay?.let { rootFrame.removeView(it) }
+        guideOverlay?.let { overlay ->
+            overlay.animate().alpha(0f).translationY(dp(18).toFloat()).setDuration(200)
+                .withEndAction { rootFrame.removeView(overlay) }.start()
+        }
         guideOverlay = null
     }
 
@@ -1245,14 +1184,18 @@ class MainActivity : ComponentActivity() {
                         },
                         requestMic = { permissionsLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO)) },
                         onStep = credStore::setGuide,
-                        setup = {
-                            startActivity(Intent(this@MainActivity, SettingsActivity::class.java)
-                                .putExtra("first_run", true))
+                        setup = { user, password ->
+                            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                runCatching {
+                                    credStore.save(user, password)
+                                    credStore.setAutoLogin(true)
+                                }.isSuccess
+                            }
                         },
                         done = {
                             credStore.setGuide(null)
                             closeGuide()
-                            showWebOnly()
+                            if (!credStore.hasCredentials()) showWebOnly()
                             loginFlowPending = true
                             webViewStarted = true
                             openAccount()
@@ -1454,7 +1397,7 @@ class MainActivity : ComponentActivity() {
         if (signPanelShown) return
         signPanelShown = true
         webView.visibility = View.GONE
-        signPanelWrap?.visibility = View.VISIBLE
+        signPanelWrap?.reveal(true)
         signPanel.visibility = View.VISIBLE
         backPanelBtn.visibility = View.GONE
         toggleWebBtn.text = "查看网页"
@@ -1567,7 +1510,7 @@ class MainActivity : ComponentActivity() {
         lastLocReqAt = 0
         // 切到网页视图 = 签到码已提交/用户在看网页 → 后台不再需要监听，立即停止全部监听（省电、防误报）
         stopListeningQuiet()
-        webView.visibility = View.VISIBLE
+        webView.reveal(true)
         signPanelWrap?.visibility = View.GONE   // 必须隐藏外层容器，否则空容器仍占一半屏
         signPanel.visibility = View.GONE
         backPanelBtn.visibility = View.VISIBLE
@@ -1700,7 +1643,7 @@ class MainActivity : ComponentActivity() {
                 retryLogin.visibility = View.VISIBLE
                 if (!signReady) {
                     panelTitleText.text = "连接未完成"
-                    loadingBar?.visibility = View.GONE
+                    loadingBar?.reveal(false)
                 }
                 dismissSplash()
             },
@@ -1723,6 +1666,20 @@ class MainActivity : ComponentActivity() {
         s.cacheMode = WebSettings.LOAD_DEFAULT
 
         webView.webChromeClient = object : WebChromeClient() {
+            override fun onProgressChanged(view: WebView, newProgress: Int) {
+                if (!webViewStarted || isDestroyed) return
+                pageProgress.apply {
+                    animate().cancel()
+                    if (newProgress < progress) progress = 0
+                    setProgress(newProgress, true)
+                    if (newProgress >= 100) {
+                        animate().alpha(0f).setStartDelay(130).setDuration(160).start()
+                    } else if (alpha < 1f) {
+                        animate().alpha(1f).setStartDelay(0).setDuration(100).start()
+                    }
+                }
+            }
+
             override fun onGeolocationPermissionsHidePrompt() {
                 pendingGeoCallback = null
                 pendingGeoOrigin = null
@@ -1769,7 +1726,7 @@ class MainActivity : ComponentActivity() {
                     if (submission != null) {
                         finishSubmission(SignRecord.STATUS_INVALID)
                         invalidShown = false
-                        invalidOverlay?.visibility = View.GONE
+                        invalidOverlay?.dismiss()
                         dismissBigCodeOverlay()
                         hideResultWaiting()
                         DebugLog.warn("登录", "签到期间需要重新认证，请在登录后核对结果")
@@ -1781,7 +1738,7 @@ class MainActivity : ComponentActivity() {
                 panelTitleText.setTextColor(SUB)
                 panelKeyGrid?.visibility = View.GONE
                 panelCodeDisplay.visibility = View.GONE
-                loadingBar?.visibility = View.VISIBLE
+                loadingBar?.reveal(true)
                 locLoadingBar?.visibility = View.GONE
                 filling = false
                 signPageFirstSeenAt = 0L
@@ -1955,8 +1912,8 @@ class MainActivity : ComponentActivity() {
         val sign = st.optBoolean("sign")
         val sign2 = st.optBoolean("sign2")
         val loc = st.optBoolean("loc")
-        // 定位中转圈默认隐藏；仅"签到页就绪 + 已登录 + 定位未拿到"时显示
-        locLoadingBar?.visibility = View.GONE
+        val waitingForLocation = sign && !loc && login.verified
+        if (!waitingForLocation || resultWaiting || filling) locLoadingBar?.reveal(false)
         val signed = st.optBoolean("signed")
         submission?.let { current ->
             val now = android.os.SystemClock.elapsedRealtime()
@@ -2006,19 +1963,15 @@ class MainActivity : ComponentActivity() {
                 if (filling || invalidShown) return
                 if (resultWaiting) {
                     // 输码后结果判定中：键盘位保持大大大转圈过渡，键盘与四位横线隐藏
-                    loadingBar?.visibility = View.VISIBLE
+                    loadingBar?.reveal(true)
                     panelKeyGrid?.visibility = View.GONE
                     panelCodeDisplay.visibility = View.GONE
                 } else {
-                // 签到界面加载完成：隐藏加载动画，显示四位横线与键盘（加载完成前隐藏，显示"加载中"）
-                panelTitleText.text = "签到就绪"
-                panelTitleText.setTextColor(TEXT)
-                panelKeyGrid?.visibility = View.VISIBLE
-                panelCodeDisplay.visibility = View.VISIBLE
-                loadingBar?.visibility = View.GONE
+                // Resolve the state once per poll so an unchanged screen never restarts its entrance.
+                loadingBar?.reveal(false)
                 prevSigned = false
                 if (signPageFirstSeenAt == 0L) signPageFirstSeenAt = System.currentTimeMillis()
-                if (sign && !loc && login.verified) {
+                if (waitingForLocation) {
                     // 已登录但定位未拿到：等定位，必要时刷新（未登录时不刷新，避免反复加载）
                     val elapsed = System.currentTimeMillis() - signPageFirstSeenAt
                     // 定位中转圈显示在键盘位置（与加载动画同款大转圈），键盘与四位横线暂隐
@@ -2026,8 +1979,8 @@ class MainActivity : ComponentActivity() {
                     panelTitleText.setTextColor(SUB)
                     panelKeyGrid?.visibility = View.GONE
                     panelCodeDisplay.visibility = View.GONE
-                    loadingBar?.visibility = View.GONE
-                    locLoadingBar?.visibility = View.VISIBLE
+                    loadingBar?.reveal(false)
+                    locLoadingBar?.reveal(true)
                     statusText.text = "签到就绪：等待定位…"
                     updateLocation()
                     if (!hasLocationPermission() && elapsed > 8000) {
@@ -2039,9 +1992,10 @@ class MainActivity : ComponentActivity() {
                     }
                 } else {
                     // 定位已就绪/无需等待：恢复键盘、关闭定位转圈，并显示当前经纬度
-                    locLoadingBar?.visibility = View.GONE
-                    panelKeyGrid?.visibility = View.VISIBLE
-                    panelCodeDisplay.visibility = View.VISIBLE
+                    panelTitleText.text = "签到就绪"
+                    panelTitleText.setTextColor(TEXT)
+                    panelKeyGrid?.reveal(true)
+                    panelCodeDisplay.reveal(true)
                     statusText.text = if (loc) "定位已就绪 · 输入 4 位签到码后自动提交" else "输入 4 位签到码后自动提交"
                     updateLocation()
                 }
@@ -2148,7 +2102,7 @@ class MainActivity : ComponentActivity() {
         submission = null
         filling = false
         val course = ScheduleParser.current(scheduleCourses, current.submittedAt)
-        records.save(current.record(status, System.currentTimeMillis(), currentVersion(), attendance, course))
+        records.save(current.record(status, System.currentTimeMillis(), currentVersion(), attendance, course)) { notice("本机记录保存失败，请检查可用空间。") }
     }
 
     private fun timeoutSign() {
@@ -2164,7 +2118,7 @@ class MainActivity : ComponentActivity() {
         finishSubmission(SignRecord.STATUS_SUCCESS, data)
         opLog("提交", "学校已确认签到完成")
         invalidShown = false
-        invalidOverlay?.visibility = View.GONE
+        invalidOverlay?.dismiss()
         dismissBigCodeOverlay()
         hideResultWaiting()
         vibrateHeavy()
@@ -2179,7 +2133,7 @@ class MainActivity : ComponentActivity() {
      *  时钟上方的大标题（panelTitleText）切换为「正在签到」 */
     private fun showResultWaiting() {
         resultWaiting = true
-        loadingBar?.visibility = View.VISIBLE
+        loadingBar?.reveal(true)
         panelKeyGrid?.visibility = View.GONE
         panelCodeDisplay.visibility = View.GONE
         panelTitleText.text = "正在签到"
@@ -2189,7 +2143,7 @@ class MainActivity : ComponentActivity() {
     /** 结果判定结束：收起转圈（键盘恢复由签到页状态机处理），大标题回到就绪文案 */
     private fun hideResultWaiting() {
         resultWaiting = false
-        loadingBar?.visibility = View.GONE
+        loadingBar?.reveal(false)
         panelTitleText.text = if (signReady) "签到就绪" else "加载中"
         panelTitleText.setTextColor(if (signReady) TEXT else SUB)
     }
@@ -2201,17 +2155,26 @@ class MainActivity : ComponentActivity() {
         hideResultWaiting()                        // 收掉结果等待转圈
         vibrateDouble()                            // 失败：快速震动两下
         statusText.text = "请先核对网页上的签到结果"
-        val ov = invalidOverlay ?: return
-        ov.alpha = 0f
-        ov.visibility = View.VISIBLE
-        ov.animate().alpha(1f).setDuration(180).start()
+        if (invalidOverlay?.isShowing == true) return
+        invalidOverlay = sheet("未收到签到确认", "可能是网络延迟或签到码有误。请先核对学校考勤结果，避免重复提交。",
+            primary = "查看网页结果", cancel = "重新输入", onCancel = {
+                dismissInvalidOverlay()
+                if (LoginSession.isSite(webView.url) && webView.url?.contains("#/sign/in/detail") == true) {
+                    prevSigned = false
+                    statusText.text = "正在重新打开签到页…"
+                    webView.loadUrl(SignInjector.HOME_URL)
+                }
+            }) {
+            dismissInvalidOverlay()
+            showWebOnly()
+        }
     }
 
     /** 关闭无效弹窗 → 恢复键盘，可重输 */
     private fun dismissInvalidOverlay() {
         if (invalidShown) finishSubmission(SignRecord.STATUS_INVALID)
         invalidShown = false
-        invalidOverlay?.visibility = View.GONE
+        invalidOverlay?.dismiss()
         manualCode = ""
         updatePanelDisplay()
         statusText.text = "签到就绪"
@@ -2293,152 +2256,23 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    /** 点击更新徽标：有更新则弹窗展示更新日志（Markdown 渲染）；检查失败则弹失败弹窗（失败信息 + GitHub 链接） */
     private fun onUpdateBadgeClick() {
         val info = updateInfo
-        if (info != null) {
-            showUpdateOverlay(info)
+        fun releases() {
+            val url = info?.htmlUrl?.takeIf { it.startsWith("https://github.com/") }
+                ?: "https://github.com/xinl0707/HDU-skl-quicksign/releases"
+            runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
+                .onFailure { notice("未找到可打开链接的应用") }
+        }
+        if (info == null) {
+            sheet("暂时无法检查更新", "请检查网络连接，或前往 GitHub 查看已发布的版本。",
+                choices = listOf("查看发布页" to ::releases), primary = "重新检查") {
+                updateChecked = false
+                checkUpdateSilent()
+            }
         } else {
-            showUpdateFailOverlay()
-        }
-    }
-
-    /** 检查失败弹窗（自绘，与更新弹窗同风格）：显示失败原因 + GitHub 仓库链接跳转 + 重新检查。
-     *  替代旧版"只弹 toast 提示去 GitHub 查看"——toast 一闪而过，用户无从操作 */
-    private fun showUpdateFailOverlay() {
-        val mask = View(this).apply { setBackgroundColor(0x66000000.toInt()) }
-        val card = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = roundedBg(CARD, 20)
-            setPadding(dp(24), dp(22), dp(24), dp(18))
-        }
-        card.addView(TextView(this).apply {
-            text = "检查更新失败"
-            textSize = 19f
-            gravity = Gravity.CENTER
-            setTextColor(TEXT)
-            setTypeface(android.graphics.Typeface.DEFAULT_BOLD)
-        }, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        ))
-        card.addView(TextView(this).apply {
-            text = "暂时无法连接 GitHub 检查新版本（网络异常或接口限流）。\n可前往仓库 Releases 页面自行查看并下载最新 APK。"
-            textSize = 14f
-            setTextColor(SUB)
-            setLineSpacing(1.3f, 1.0f)
-            setPadding(dp(0), dp(12), dp(0), dp(0))
-        }, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        ))
-        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val linkBtn = button("前往 GitHub 仓库", ACCENT, 0xFFFFFFFF.toInt(), big = true, radius = 16)
-        linkBtn.setOnClickListener {
-            rootFrame.removeView(mask); rootFrame.removeView(card)
-            try {
-                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/xinl0707/HDU-skl-quicksign/releases")))
-            } catch (e: Exception) {
-                toast("未找到可打开链接的应用")
-            }
-        }
-        row.addView(linkBtn, LinearLayout.LayoutParams(
-            0, dp(44), 1f
-        ).apply { marginEnd = dp(6) })
-        val retryBtn = button("重新检查", LIGHT, TEXT, big = true, radius = 16)
-        retryBtn.setOnClickListener {
-            rootFrame.removeView(mask); rootFrame.removeView(card)
-            updateChecked = false
-            checkUpdateSilent()
-        }
-        row.addView(retryBtn, LinearLayout.LayoutParams(
-            0, dp(44), 1f
-        ).apply { marginStart = dp(6) })
-        card.addView(row, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { topMargin = dp(16) })
-        rootFrame.addView(mask, FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-        rootFrame.addView(card, FrameLayout.LayoutParams(
-            resources.displayMetrics.widthPixels - dp(48), ViewGroup.LayoutParams.WRAP_CONTENT,
-            Gravity.CENTER
-        ))
-        card.alpha = 0f; card.scaleX = 0.94f; card.scaleY = 0.94f
-        card.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(220).start()
-    }
-
-    /** 自绘更新弹窗（与 App 其余浮层同风格，不用系统 AlertDialog）：标题 + Markdown 渲染的更新日志（可滚动）+ 去下载 / 稍后 */
-    private fun showUpdateOverlay(info: UpdateInfo) {
-        if (updateOverlay == null) {
-            val ov = FrameLayout(this).apply {
-                visibility = View.GONE
-                setBackgroundColor(0x66000000.toInt())   // 半透明遮罩
-            }
-            val card = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                gravity = Gravity.CENTER_HORIZONTAL
-                background = roundedBg(CARD, 30)
-                setPadding(dp(26), dp(22), dp(26), dp(20))
-            }
-            card.addView(TextView(this).apply {
-                textSize = 19f
-                setTextColor(ACCENT)
-                gravity = Gravity.CENTER
-                setTypeface(android.graphics.Typeface.DEFAULT_BOLD)
-            }, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            ))
-            // 更新日志区：Markdown 渲染 + 可滚动（高度上限屏高 40%，超出滚动查看）
-            updateOverlayLog = TextView(this).apply {
-                textSize = 13f
-                setTextColor(TEXT)
-                setLineSpacing(1.3f, 1.0f)
-                setVerticalScrollBarEnabled(true)
-                movementMethod = android.text.method.LinkMovementMethod.getInstance()
-            }
-            val logMaxH = (resources.displayMetrics.heightPixels * 0.4f).toInt()
-            card.addView(updateOverlayLog, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, logMaxH
-            ).apply { topMargin = dp(12) })
-            // 按钮行：稍后（浅色）+ 去下载（主题色实心）
-            val btnRow = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER
-            }
-            val laterBtn = button("稍后", LIGHT, TEXT, radius = 18)
-            laterBtn.setOnClickListener { ov.visibility = View.GONE }
-            btnRow.addView(laterBtn, LinearLayout.LayoutParams(0, dp(46), 1f).apply { rightMargin = dp(12) })
-            val downloadBtn = button("去下载", ACCENT, 0xFFFFFFFF.toInt(), radius = 18)
-            downloadBtn.setOnClickListener {
-                ov.visibility = View.GONE
-                // 直接跳转 Release 页面（浏览器里选 APK 下载）；不跳 APK 直链——直链下载在部分网络下不稳定
-                if (info.htmlUrl.isNotEmpty()) {
-                    startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(info.htmlUrl)))
-                }
-            }
-            btnRow.addView(downloadBtn, LinearLayout.LayoutParams(0, dp(46), 1f))
-            card.addView(btnRow, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(18) })
-            ov.addView(card, FrameLayout.LayoutParams(
-                resources.displayMetrics.widthPixels - dp(48), FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.CENTER
-            ))
-            rootFrame.addView(ov, FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
-            ))
-            updateOverlay = ov
-        }
-        // 首次打开卡片标题（版本号）
-        (updateOverlay?.getChildAt(0) as? android.view.ViewGroup)?.getChildAt(0)?.let { t ->
-            (t as? TextView)?.text = "发现新版本 ${info.version}"
-        }
-        updateOverlayLog?.text = Markdown.toSpanned(info.changelog.ifEmpty { "更新详情请前往 GitHub Release 页面查看" })
-        // 显示动画：与其他浮层一致的缩放 + 淡入
-        updateOverlay?.apply {
-            visibility = View.VISIBLE
-            alpha = 0f
-            scaleX = 0.92f
-            scaleY = 0.92f
-            animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(220).start()
+            sheet("发现新版本 ${info.version}", Markdown.toSpanned(info.changelog.ifEmpty { "请前往发布页查看更新详情。" }),
+                primary = "前往下载", cancel = "稍后", action = ::releases)
         }
     }
 
@@ -2747,7 +2581,7 @@ class MainActivity : ComponentActivity() {
     // ------------------------------------------------------------------ 工具
 
     private fun toast(msg: String) {
-        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+        notice(msg)
     }
 
     private fun toastOnce(key: String, msg: String) {

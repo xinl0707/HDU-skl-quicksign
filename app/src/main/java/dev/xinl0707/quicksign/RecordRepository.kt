@@ -13,16 +13,14 @@ internal class RecordRepository(context: Context) {
         val dispatcher = worker.asCoroutineDispatcher()
     }
 
-    fun save(record: SignRecord) {
+    fun save(record: SignRecord, failed: () -> Unit) {
         worker.execute {
             try {
                 SignRecordStore(app).use { it.insert(record) }
                 DebugLog.info("记录", "签到结果已保存")
             } catch (e: android.database.SQLException) {
                 DebugLog.error("记录", "本地写入失败，请检查存储空间")
-                android.os.Handler(app.mainLooper).post {
-                    android.widget.Toast.makeText(app, "未能保存本机记录，请检查可用空间。", android.widget.Toast.LENGTH_LONG).show()
-                }
+                android.os.Handler(app.mainLooper).post { failed() }
             }
         }
     }
