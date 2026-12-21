@@ -62,18 +62,25 @@ class CredentialStore(context: Context) {
         }
     }
 
-    fun save(username: String, password: String, autoLogin: Boolean) {
-        prefs.edit()
+    fun save(username: String, password: String) {
+        val previous = this.username()
+        val edit = prefs.edit()
+        if (previous != null && previous != username) edit.putBoolean("resetSession", true)
+        edit.putLong("credentialRevision", credentialRevision() + 1)
             .putString("username", encrypt(username))
             .putString("password", encrypt(password))
-            .putBoolean("autoLogin", autoLogin)
             .apply()
     }
+
+    fun credentialRevision() = prefs.getLong("credentialRevision", 0L)
+    fun needsSessionReset() = prefs.getBoolean("resetSession", false)
+    fun setSessionReset(required: Boolean) = prefs.edit().putBoolean("resetSession", required).apply()
 
     fun username(): String? = prefs.getString("username", null)?.let { decrypt(it) }
     fun password(): String? = prefs.getString("password", null)?.let { decrypt(it) }
     fun hasCredentials(): Boolean = !username().isNullOrEmpty() && !password().isNullOrEmpty()
     fun autoLogin(): Boolean = prefs.getBoolean("autoLogin", true)
+    fun setAutoLogin(enabled: Boolean) = prefs.edit().putBoolean("autoLogin", enabled).apply()
 
     fun clear() {
         prefs.edit().remove("username").remove("password").apply()
@@ -83,6 +90,16 @@ class CredentialStore(context: Context) {
 
     /** MIMO API Key（加密存储） */
     fun mimoApiKey(): String? = prefs.getString("mimo_key", null)?.let { decrypt(it) }
+
+    internal fun configureMiMo(key: String, listen: Boolean) {
+        require(key.isNotBlank())
+        prefs.edit()
+            .putString("mimo_key", encrypt(key.trim()))
+            .putString("mimo_url", "https://api.xiaomimimo.com/v1")
+            .putString("mimo_asr_model", "mimo-v2.5-asr")
+            .putBoolean("auto_listen", listen)
+            .apply()
+    }
 
     fun setMimoApiKey(key: String) {
         prefs.edit().putString("mimo_key", if (key.isBlank()) null else encrypt(key)).apply()
@@ -142,7 +159,16 @@ class CredentialStore(context: Context) {
     /** 记录同意信息（时间/版本/设备）到本地 */
     fun setDisclaimerAccepted(record: String) {
         prefs.edit().putBoolean("disclaimer_accepted", true)
-            .putString("disclaimer_record", record).apply()
+            .putString("disclaimer_record", record)
+            .putBoolean("auto_listen", prefs.getBoolean("auto_listen", false))
+            .putString("guide_step", GuideStep.START.name).apply()
+    }
+
+    // Existing installs have consent but no pending step.
+    internal fun pendingGuide() = GuideStep.restore(prefs.getString("guide_step", null))
+
+    internal fun setGuide(step: GuideStep?) {
+        prefs.edit().putString("guide_step", step?.name).apply()
     }
 
     /** 读取免责声明同意记录（含时间/版本/设备信息） */

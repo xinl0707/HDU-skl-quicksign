@@ -1,6 +1,5 @@
 package dev.xinl0707.quicksign
 
-import org.json.JSONObject
 
 /**
  * 注入到上课啦签到系统页面里的 JavaScript 引擎。
@@ -25,146 +24,13 @@ object SignInjector {
     /** 页面状态探测：返回 JSON 字符串 */
     val JS_DETECT_STATE: String = """
         (function(){
-          var pw = document.querySelector('input[type=password]');
-          var hasPw = !!pw;
-          var captcha = false;
-          if (hasPw) {
-            captcha = !!document.querySelector('img[src*="captcha" i], img[src*="code" i], img[src*="verify" i], [id*="captcha" i], [class*="captcha" i]');
-          }
           var sign = !!document.getElementById('captcha-trigger-btn');
           var sign2 = !!document.querySelector('.stu-sign');
           var loc = !!document.querySelector('.sign-page .tip-item.location');
           var hash = window.location.hash || '';
-          var signed = hash.indexOf('/sign/in/detail') >= 0;
-          return JSON.stringify({hasPw: hasPw, captcha: captcha, sign: sign, sign2: sign2, loc: loc, signed: signed, hash: hash});
-        })()
-    """.trimIndent()
-
-    /**
-     * 自动登录脚本：检测到密码输入框即视为登录页（统一认证 Angular/Ionic 表单）。
-     * v1.5 加固：
-     * - 账号框用精确选择器（name=username / id=nameInput 优先），避免选中页面其它文本框；
-     * - 填值后用 input/change/keyup/ionInput 完整事件序列，确保 Angular model 同步；
-     * - submit=true 时等待 800ms 让 model 同步后再点登录按钮（避免 hidden 字段为空导致"账号不行"）。
-     * 返回：will-submit / filled-only / no-login-page / no-uname
-     */
-    fun jsAutoLogin(username: String, password: String, submit: Boolean = true): String {
-        val u = JSONObject.quote(username)
-        val p = JSONObject.quote(password)
-        val submitJs = if (submit) """
-              setTimeout(function(){
-                // 等 Angular model 同步到 hidden 提交字段 + 登录按钮渲染完成（最多约 2.4s），
-                // 两者就绪后才点击登录；找不到 hidden 字段时以按钮出现为准
-                function findBtn(){
-                  var b = document.querySelector('button[type=submit]')
-                    || document.querySelector('.login-btn, button.login-btn, #loginBtn, #submitBtn, ion-button[type="submit"], .van-button--primary');
-                  if (b) return b;
-                  var all = document.querySelectorAll('button, a, input[type=submit], [role="button"]');
-                  for (var i = 0; i < all.length; i++) {
-                    var x = all[i];
-                    if (/登录|登\s*录|sign\s*in|submit|login/i.test(x.textContent || x.value || '')) { return x; }
-                  }
-                  return null;
-                }
-                function doClick(){
-                  var btn = findBtn();
-                  if (!btn) {
-                    var form = document.querySelector('form');
-                    if (form) { try { form.requestSubmit(); window.__autoLoginSubmitted = true; } catch(e) {} }
-                    return;
-                  }
-                  try { if (btn.disabled) btn.disabled = false; } catch(e) {}
-                  try {
-                    btn.dispatchEvent(new MouseEvent('mousedown', {bubbles: true, cancelable: true}));
-                    btn.dispatchEvent(new MouseEvent('mouseup', {bubbles: true, cancelable: true}));
-                  } catch(e) {}
-                  // 移动端（Ionic/Vant）按钮常只响应 touch 事件
-                  try {
-                    btn.dispatchEvent(new TouchEvent('touchstart', {bubbles: true, cancelable: true}));
-                    btn.dispatchEvent(new TouchEvent('touchend', {bubbles: true, cancelable: true}));
-                  } catch(e) {}
-                  try { btn.click(); window.__autoLoginSubmitted = true; } catch(e) {}
-                }
-                function waitReady(round){
-                  var hu = document.querySelector('input[name=username][type=hidden]');
-                  var hp = document.querySelector('input[name=password][type=hidden]');
-                  var ok = true;
-                  if (hu) ok = ok && (hu.value === u);
-                  if (hp) ok = ok && (hp.value === p);
-                  var btn = findBtn();
-                  if ((ok && btn) || round >= 8) { doClick(); }
-                  else { setTimeout(function(){ waitReady(round + 1); }, 300); }
-                }
-                waitReady(0);
-              }, 500);
-              return 'will-submit';
-        """.trimIndent() else "return 'filled-only';"
-        return """
-            (function(u, p){
-              var pw = document.querySelector('input[type=password]');
-              if (!pw) return 'no-login-page';
-              var uname = document.querySelector('input[name=username]:not([type=hidden])')
-                || document.querySelector('input[id="nameInput"]')
-                || document.querySelector('input[type=text][name*="user" i]')
-                || document.querySelector('input[type=text]')
-                || document.querySelector('input[placeholder*="学工号" i]')
-                || document.querySelector('input[placeholder*="账号" i]')
-                || document.querySelector('input:not([type]):not([type=hidden])');
-              if (!uname) return 'no-uname';
-              // 手机端默认可能停在"短信验证码"登录方式：先切到"用户名密码/账号密码"选项卡，
-              // 密码登录表单才会真正可提交（填表在前、点按钮在 500ms 后）
-              (function(){
-                var tabs = document.querySelectorAll('.van-tab, [role="tab"], .tab, ion-segment-button, .segment-button, .login-type, [class*="login"][class*="tab"], [class*="type"]');
-                for (var i = 0; i < tabs.length; i++) {
-                  var tx = (tabs[i].textContent || '') + ' ' + (tabs[i].getAttribute('class') || '');
-                  if (/用户名密码|账号密码|密码登录|账号登录/i.test(tx) && !/短信|验证码|扫码/i.test(tx)) {
-                    try { tabs[i].click(); } catch(e) {}
-                    break;
-                  }
-                }
-              })();
-              function setVal(el, v){
-                var proto = el.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
-                var setter = Object.getOwnPropertyDescriptor(proto, 'value').set;
-                setter.call(el, v);
-                var evs = ['input', 'change', 'keyup'];
-                for (var i = 0; i < evs.length; i++) {
-                  var ev;
-                  if (evs[i] === 'keyup') {
-                    try { ev = new KeyboardEvent('keyup', {bubbles: true, key: v.slice(-1)}); } catch(e) { ev = new Event('keyup', {bubbles: true}); }
-                  } else {
-                    ev = new Event(evs[i], {bubbles: true});
-                  }
-                  el.dispatchEvent(ev);
-                }
-                try { el.dispatchEvent(new Event('ionInput', {bubbles: true, cancelable: true})); } catch(e) {}
-              }
-              setVal(uname, u);
-              setVal(pw, p);
-              $submitJs
-            })($u, $p)
-        """.trimIndent()
-    }
-
-    /**
-     * 统一认证按屏幕尺寸判断移动/桌面端。登录页注入：把 viewport 扩宽到 1440，
-     * 让响应式布局切换为电脑端（账号密码表单更完整、界面更接近桌面浏览器），
-     * 然后触发 resize 让 Ionic/Angular 重新计算平台标记。
-     */
-    val JS_SSO_DESKTOP_VIEW: String = """
-        (function(){
-          var m = document.querySelector('meta[name=viewport]');
-          if (m) {
-            m.setAttribute('content', 'width=1440, initial-scale=1');
-          } else {
-            var nm = document.createElement('meta');
-            nm.name = 'viewport';
-            nm.content = 'width=1440, initial-scale=1';
-            document.head.appendChild(nm);
-          }
-          try { window.dispatchEvent(new Event('resize')); } catch(e) {}
-          try { window.dispatchEvent(new Event('orientationchange')); } catch(e) {}
-          return 'viewport-ok';
+          var signed = /^#\/sign\/in\/detail\/?(?:[?]|$)/.test(hash);
+          var detail = signed && document.body ? document.body.innerText.slice(0, 12000) : '';
+          return JSON.stringify({sign: sign, sign2: sign2, loc: loc, signed: signed, detail: detail});
         })()
     """.trimIndent()
 
@@ -179,6 +45,11 @@ object SignInjector {
     fun jsFillCode(code: String): String {
         return """
             (function(code){
+              if (location.origin !== 'https://skl.hdu.edu.cn' || location.hash.split('?')[0] !== '#/sign/in') return;
+              var run = window.__quickSignRun = {};
+              function current() {
+                return window.__quickSignRun === run && location.hash.split('?')[0] === '#/sign/in';
+              }
               window.__fillDone = null;
               window.__fillFail = null;
 
@@ -264,9 +135,11 @@ object SignInjector {
 
               // 盲输：逐键点击，间隔 180ms（签到窗口仅 15 秒，越快越好；180ms 足够 Vant 处理 touch）
               function blindFill(i){
+                  if (!current()) return;
                 if (i >= code.length) {
                   setTimeout(function(){
-                    // 页面已跳 #/sign/in/detail = 盲输已触发提交并成功（键盘消失导致 filledCount 失真），直接判成功
+                    if (window.__quickSignRun !== run) return;
+                    // 详情路由只标记输入完成，最终结果由原生端核对网页正文。
                     if (location.hash.indexOf('#/sign/in/detail') >= 0) { window.__fillDone = true; return; }
                     var n = filledCount();
                     if (n === code.length) { window.__fillDone = true; }
@@ -289,21 +162,19 @@ object SignInjector {
                 setTimeout(function(){ blindFill(i); }, 180);
               }
 
-              // 清残留后整体重试（最多整体 2 轮）
-              function clearAndRetry(round){
+              // 输入前只清理本次读取到的残留
+              function clearAndFill(){
                 var cleared = 0;
                 function doClear(){
+                  if (!current()) return;
                   var n = filledCount();
-                  if (n <= 0 || cleared >= 6) {
-                    if (round < 2) blindFill(0);
-                    else {
-                      window.__fillDone = 'fail';
-                      window.__fillFail = 'retry-limit:' + n;
-                    }
+                  if (n <= 0) { blindFill(0); return; }
+                  var del = findDelete();
+                  if (!del || cleared >= 4) {
+                    window.__fillDone = 'fail';
+                    window.__fillFail = 'not-empty';
                     return;
                   }
-                  var del = findDelete();
-                  if (!del) { blindFill(0); return; }
                   press(del);
                   cleared++;
                   setTimeout(doClear, 150);
@@ -313,12 +184,13 @@ object SignInjector {
 
               // 先确保键盘显示（Vant 键盘未显示时按键 DOM 不存在）
               function ensureKb(round){
+                  if (!current()) return;
                 var kb = document.querySelector('.van-number-keyboard');
                 var shown = kb && kb.getBoundingClientRect().width > 0 && kb.getBoundingClientRect().height > 0;
-                if (shown) { clearAndRetry(0); return; }
+                if (shown) { clearAndFill(); return; }
                 var item = document.querySelector('.van-password-input__item');
                 if (item) { try { item.click(); } catch(e) {} }
-                if (round >= 3) { clearAndRetry(0); return; }
+                if (round >= 3) { clearAndFill(); return; }
                 setTimeout(function(){ ensureKb(round + 1); }, 250);
               }
               setTimeout(function(){ ensureKb(0); }, 100);
@@ -338,138 +210,6 @@ object SignInjector {
           if (d === true) return 'ok';
           if (d === 'fail') return 'fail:' + f;
           return '';
-        })()
-    """.trimIndent()
-
-    /**
-     * 逐位注入：手动键盘每按一个数字，立即把该数字输入到网页密码框（不等待输满）。
-     * 键盘未显示时先点击密码框拉起；找到数字键后派发 touch 序列（Vant 只响应 touch）。
-     * 输入期间由用户在弹层里逐位操作，网页密码框实时逐位亮起（明文），输满 4 位页面自动提交。
-     */
-    fun jsFillDigit(digit: String): String {
-        val d = JSONObject.quote(digit)
-        return """
-            (function(d){
-              function ensureKb(round){
-                var kb = document.querySelector('.van-number-keyboard');
-                var shown = kb && kb.getBoundingClientRect().width > 0 && kb.getBoundingClientRect().height > 0;
-                if (shown) { doPress(); return; }
-                var item = document.querySelector('.van-password-input__item');
-                if (item) { try { item.click(); } catch(e){} }
-                if (round >= 3) { doPress(); return; }
-                setTimeout(function(){ ensureKb(round + 1); }, 250);
-              }
-              function doPress(){
-                var all = document.querySelectorAll('.van-key__wrapper, .van-key');
-                var cands = [];
-                for (var i = 0; i < all.length; i++) {
-                  var el = all[i];
-                  if (el.classList && (el.classList.contains('van-key--delete') || el.classList.contains('van-key--clear'))) continue;
-                  var t = (el.textContent || '').replace(/\s+/g, '');
-                  if (t === d) cands.push(el);
-                }
-                if (!cands.length) { window.__digitDone = 'fail'; return; }
-                var key = null;
-                for (var j = 0; j < cands.length; j++) {
-                  var c = cands[j];
-                  if (c.classList && c.classList.contains('van-key')) { key = c; break; }
-                }
-                if (!key) {
-                  for (var k = 0; k < cands.length; k++) {
-                    if (cands[k].getBoundingClientRect().width > 0) { key = cands[k]; break; }
-                  }
-                }
-                if (!key) key = cands[0];
-                var tch;
-                try { if (window.Touch) tch = new Touch({identifier: (Date.now() & 0xffff), target: key, clientX: 50, clientY: 50, radiusX: 2, radiusY: 2, force: 1}); } catch(e) {}
-                if (tch) {
-                  key.dispatchEvent(new TouchEvent('touchstart', {bubbles: true, cancelable: true, touches: [tch], targetTouches: [tch], changedTouches: [tch]}));
-                  key.dispatchEvent(new TouchEvent('touchend', {bubbles: true, cancelable: true, touches: [], targetTouches: [], changedTouches: [tch]}));
-                } else {
-                  key.click();
-                }
-                window.__digitDone = true;
-              }
-              setTimeout(function(){ ensureKb(0); }, 100);
-            })($d)
-        """.trimIndent()
-    }
-
-    /**
-     * 清空网页密码框残留（打开手动键盘时调用，重新开始输入）：
-     * 拉起键盘后连按删除键最多 4 次。
-     */
-    val JS_CLEAR_SITE_CODE: String = """
-        (function(){
-          function press(el){
-            var tch;
-            try { if (window.Touch) tch = new Touch({identifier: (Date.now() & 0xffff), target: el, clientX: 50, clientY: 50, radiusX: 2, radiusY: 2, force: 1}); } catch(e) {}
-            if (tch) {
-              el.dispatchEvent(new TouchEvent('touchstart', {bubbles: true, cancelable: true, touches: [tch], targetTouches: [tch], changedTouches: [tch]}));
-              el.dispatchEvent(new TouchEvent('touchend', {bubbles: true, cancelable: true, touches: [], targetTouches: [], changedTouches: [tch]}));
-            } else {
-              el.click();
-            }
-          }
-          function findDel(){
-            var dels = document.querySelectorAll('.van-key--delete');
-            for (var i = 0; i < dels.length; i++) {
-              if (dels[i].getBoundingClientRect().width > 0) return dels[i];
-            }
-            return dels.length ? dels[0] : null;
-          }
-          function ensureKb(round){
-            var kb = document.querySelector('.van-number-keyboard');
-            if (kb && kb.getBoundingClientRect().width > 0 && kb.getBoundingClientRect().height > 0) { doClear(); return; }
-            var item = document.querySelector('.van-password-input__item');
-            if (item) { try { item.click(); } catch(e){} }
-            if (round >= 3) { doClear(); return; }
-            setTimeout(function(){ ensureKb(round + 1); }, 250);
-          }
-          function doClear(){
-            var del = findDel();
-            if (!del) return;
-            var n = 0;
-            function tick(){
-              if (n >= 4) return;
-              press(del);
-              n++;
-              setTimeout(tick, 150);
-            }
-            tick();
-          }
-          setTimeout(function(){ ensureKb(0); }, 100);
-        })()
-    """.trimIndent()
-
-    /**
-     * 收起网页自带的 Vant 数字键盘：
-     * Vant NumberKeyboard 在 hideOnClickOutside 时监听 document 的 touchstart，
-     * 点键盘外任意处即收起，所以在 body 上派发一次合成 touchstart。
-     * 注意：签到页键盘的关闭按钮文案是"签到"（点击会提交），绝不能点关闭按钮。
-     */
-    val JS_CLOSE_SITE_KEYBOARD: String = """
-        (function(){
-          var kb = document.querySelector('.van-number-keyboard');
-          if (!kb) return 'none';
-          try {
-            var r = kb.getBoundingClientRect();
-            if (r.width <= 0 || r.height <= 0) return 'hidden';
-          } catch(e) {}
-          try {
-            if (window.Touch) {
-              var t = new Touch({identifier: 2, target: document.body, clientX: 5, clientY: 5, radiusX: 1, radiusY: 1, force: 1});
-              document.body.dispatchEvent(new TouchEvent('touchstart', {bubbles: true, cancelable: true, touches: [t], targetTouches: [t], changedTouches: [t]}));
-              return 'tap-outer';
-            }
-          } catch(e) {}
-          try {
-            var item = document.querySelector('.van-password-input');
-            if (item) {
-              item.dispatchEvent(new TouchEvent('touchstart', {bubbles: true, cancelable: true}));
-            }
-          } catch(e) {}
-          return 'fallback';
         })()
     """.trimIndent()
 }

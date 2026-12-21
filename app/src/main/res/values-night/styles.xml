@@ -6,5 +6,6 @@
         <item name="android:statusBarColor">#141519</item>
         <item name="android:navigationBarColor">#141519</item>
         <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowAnimationStyle">@style/PageMotion</item>
     </style>
 </resources>
