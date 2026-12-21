@@ -119,11 +119,12 @@ internal class LoginSession(
         }
     }
 
-    private fun handOff(reason: String) {
+    private fun handOff(reason: String, canRetry: Boolean = false) {
         manualOnly = true
         DebugLog.warn("登录", reason)
         message(reason)
         manual()
+        if (canRetry) retry(reason)
     }
 
     fun check() {
@@ -167,14 +168,26 @@ internal class LoginSession(
                             nextCheck = SystemClock.elapsedRealtime() + 4000
                             progress("正在提交登录，请稍候…")
                             evaluate("$form($args, true)") { clicked ->
-                                if (clicked != "submitted") handOff("登录页面已变化，请在网页确认后登录。")
+                                when (clicked) {
+                                    "submitted" -> Unit
+                                    "waiting", "filled" -> {
+                                        submitted = false
+                                        nextCheck = 0
+                                        if (++attempts >= 15) handOff("表单仍在刷新，请点重试。", true)
+                                    }
+                                    "challenge" -> handOff("请在网页完成验证码或二次验证。")
+                                    else -> handOff("登录页面已变化，请在网页确认后登录。")
+                                }
                             }
                         }
                         "challenge" -> handOff("请在网页完成验证码或二次验证。")
                         "rejected" -> handOff("认证未通过，请核对账号和网页提示。")
                         "filled" -> progress("账号已填写，等待登录按钮就绪…")
-                        "waiting" -> if (++attempts >= 9) handOff("暂时无法自动登录，请在网页继续。")
-                        else -> handOff("请在网页核对账号并完成登录。")
+                        "waiting", "invalid" -> if (++attempts >= 15)
+                            handOff("登录表单未就绪，可点重试或手动登录。", true)
+                        "edited" -> handOff("已暂停自动填写，请继续手动登录。")
+                        "unstable" -> handOff("登录页反复清空输入框，请点重试。", true)
+                        else -> handOff("无法安全填写当前表单，可重试或手动登录。", true)
                     }
                 }
             }

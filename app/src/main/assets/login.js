@@ -13,6 +13,7 @@
     function label(el) {
         return (el.textContent || el.value || '').replace(/\s/g, '');
     }
+    if (window.__quickSignEdited) return 'edited';
     if (window.__quickSignDone) return 'manual';
     var pw = find(document, 'input[type=password]');
     if (!pw) {
@@ -25,9 +26,17 @@
         }
         return 'waiting';
     }
-    if (pw.form && pw.form.action && new URL(pw.form.action, location.href).origin !== location.origin) return 'manual';
+    function safeAction(url) {
+        if (!url) return true;
+        try {
+            var origin = new URL(url, location.href).origin;
+            return origin === 'https://cas.hdu.edu.cn' || origin === 'https://sso.hdu.edu.cn';
+        } catch (_) { return false; }
+    }
+    if (pw.form && !safeAction(pw.form.action)) return 'manual';
     var root = pw.form || document;
-    var name = find(root, 'input[name=username],#nameInput,input[autocomplete=username],input[placeholder*="学工号"],input[placeholder*="学号"],input[placeholder*="账号"],input[placeholder*="用户名"]')
+    var name = find(root, 'input[placeholder*="学工号"],input[placeholder*="证件号"],input[placeholder*="绑定手机"]')
+        || find(root, 'input[name=username],#nameInput,input[autocomplete=username],input[placeholder*="学工号"],input[placeholder*="学号"],input[placeholder*="账号"],input[placeholder*="用户名"]')
         || find(root, 'input[type=text],input:not([type])', function (el) {
             return !/code|captcha|验证码/i.test(el.name + el.placeholder);
         });
@@ -39,30 +48,42 @@
     if (challenge && window.__quickSignFilled) return 'challenge';
     function set(el, value) {
         Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, value);
-        ['input', 'change', 'keyup', 'ionInput'].forEach(function (type) {
-            el.dispatchEvent(new Event(type, { bubbles: true }));
+        ['input', 'change', 'keyup'].forEach(function (type) {
+            el.dispatchEvent(new Event(type, { bubbles: true, composed: true }));
         });
+        if (el.closest && el.closest('ion-input') && typeof CustomEvent === 'function') {
+            el.dispatchEvent(new CustomEvent('ionInput', { bubbles: true, composed: true, detail: {value: value} }));
+        }
     }
-    if (!window.__quickSignFilled) {
-        if ((document.activeElement === pw && pw.value) || (document.activeElement === name && name.value)) return 'manual';
-        if ((name.value && name.value !== user) || (pw.value && pw.value !== password)) return 'manual';
+    // Keep only flags, never credentials. A trusted deletion is also a manual edit.
+    if (!window.__quickSignWatching && document.addEventListener) {
+        window.__quickSignWatching = true;
+        document.addEventListener('input', function (event) {
+            if (event.isTrusted && event.target instanceof HTMLInputElement) window.__quickSignEdited = true;
+        }, true);
+    }
+    if ((name.value && name.value !== user) || (pw.value && pw.value !== password)) return 'manual';
+    if (!window.__quickSignFilled || !name.value || !pw.value) {
+        if (commit === true && window.__quickSignFilled) return 'waiting';
+        if (window.__quickSignFilled && (document.activeElement === name || document.activeElement === pw)) return 'edited';
+        if ((window.__quickSignFills || 0) >= 3) return 'unstable';
+        window.__quickSignFills = (window.__quickSignFills || 0) + 1;
+        if (!name.value) set(name, user);
+        if (pw.isConnected !== false && !pw.value) set(pw, password);
         window.__quickSignFilled = true;
-        set(name, user);
-        set(pw, password);
         return challenge ? 'challenge' : 'filled';
     }
-    // Let Angular update the form between polls. Never overwrite a manual edit.
-    if (name.value !== user || pw.value !== password) return 'manual';
     var hidden = root.querySelectorAll('input[type=hidden][name=username],input[type=hidden][name=password]');
     if (Array.prototype.some.call(hidden, function (el) { return !el.value; })) return 'waiting';
-    var button = find(root, 'button,ion-button,input[type=submit],input[type=button],[role=button],.login-btn,#loginBtn,#submitBtn,a', function (el) {
+    var button = find(root, 'button,ion-button,input[type=submit],input[type=button],[role=button],.login-btn,.login-button,.loginBtn,#loginBtn,#submitBtn,a,div[class*=login],span[class*=login]', function (el) {
         return /^(登录|立即登录|统一认证登录|登陆|login|signin)$/i.test(label(el)) ||
             (!label(el) && el.type === 'submit' && pw.form);
     });
     if (!button || button.disabled || button.getAttribute('aria-disabled') === 'true' ||
         button.classList.contains('disabled') || button.classList.contains('button-disabled')) return 'waiting';
     if (button.formAction && button.hasAttribute('formaction') &&
-        new URL(button.formAction, location.href).origin !== location.origin) return 'manual';
+        !safeAction(button.formAction)) return 'manual';
+    if (button.href && !safeAction(button.href)) return 'manual';
     if (commit !== true) return 'ready';
     window.__quickSignDone = true;
     button.click();
