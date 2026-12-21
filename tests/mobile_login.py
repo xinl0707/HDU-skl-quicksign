@@ -64,5 +64,37 @@ with sync_playwright() as api:
     page.evaluate("""document.body.insertAdjacentHTML('beforeend', '<input placeholder="验证码">')""")
     assert run(True) == "challenge"
     assert page.evaluate("clicks") == 0
+    # A redraw with autofocus should not be treated as a manual edit.
+    page.reload()
+    assert run() == "filled"
+    redraw()
+    page.locator("input").first.focus()
+    assert run() == "filled"
+    assert run() == "ready"
+    page.evaluate("""() => {
+        const form = document.querySelector('form')
+        form.id = "account"
+        form.insertAdjacentHTML('beforeend','<input type=hidden name=username><input type=hidden name=password>')
+        const button = form.querySelector('button')
+        document.body.append(button)
+        button.setAttribute('form', 'account')
+        button.disabled = true
+    }""")
+    assert run() == "waiting"
+    page.evaluate("document.querySelector('button').disabled = false")
+    assert run() == "ready"
+    assert run(True) == "submitted"
+    assert page.evaluate("clicks") == 1
+
+    # Fresh browsing context, as after clearing app browser data.
+    page.close()
+    page = browser.new_page(viewport={"width": 393, "height": 850})
+    page.route("**/*", lambda r: r.fulfill(content_type="text/html; charset=utf-8", body=PAGE))
+    page.goto("https://sso.hdu.edu.cn/login")
+    assert run() == "filled"
+    assert run() == "ready"
+    assert run(True) == "submitted"
+    run(True)
+    assert page.evaluate("clicks") == 1
     browser.close()
     print("Chromium mobile form scenarios passed")

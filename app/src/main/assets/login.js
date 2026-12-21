@@ -13,6 +13,13 @@
     function label(el) {
         return (el.textContent || el.value || '').replace(/\s/g, '');
     }
+    // Install before the login page finishes mounting so a real edit always wins.
+    if (!window.__quickSignWatching && document.addEventListener) {
+        window.__quickSignWatching = true;
+        document.addEventListener('input', function (event) {
+            if (event.isTrusted && event.target instanceof HTMLInputElement) window.__quickSignEdited = true;
+        }, true);
+    }
     if (window.__quickSignEdited) return 'edited';
     if (window.__quickSignDone) return 'manual';
     var pw = find(document, 'input[type=password]');
@@ -55,17 +62,9 @@
             el.dispatchEvent(new CustomEvent('ionInput', { bubbles: true, composed: true, detail: {value: value} }));
         }
     }
-    // Keep only flags, never credentials. A trusted deletion is also a manual edit.
-    if (!window.__quickSignWatching && document.addEventListener) {
-        window.__quickSignWatching = true;
-        document.addEventListener('input', function (event) {
-            if (event.isTrusted && event.target instanceof HTMLInputElement) window.__quickSignEdited = true;
-        }, true);
-    }
     if ((name.value && name.value !== user) || (pw.value && pw.value !== password)) return 'manual';
     if (!window.__quickSignFilled || !name.value || !pw.value) {
         if (commit === true && window.__quickSignFilled) return 'waiting';
-        if (window.__quickSignFilled && (document.activeElement === name || document.activeElement === pw)) return 'edited';
         if ((window.__quickSignFills || 0) >= 3) return 'unstable';
         window.__quickSignFills = (window.__quickSignFills || 0) + 1;
         if (!name.value) set(name, user);
@@ -73,12 +72,21 @@
         window.__quickSignFilled = true;
         return challenge ? 'challenge' : 'filled';
     }
-    var hidden = root.querySelectorAll('input[type=hidden][name=username],input[type=hidden][name=password]');
-    if (Array.prototype.some.call(hidden, function (el) { return !el.value; })) return 'waiting';
-    var button = find(root, 'button,ion-button,input[type=submit],input[type=button],[role=button],.login-btn,.login-button,.loginBtn,#loginBtn,#submitBtn,a,div[class*=login],span[class*=login]', function (el) {
+    // Some forms populate hidden fields inside the click handler. Wait for the
+    // visible fields and enabled submit control, never populate hidden fields.
+    function loginLabel(el) {
         return /^(登录|立即登录|统一认证登录|登陆|login|signin)$/i.test(label(el)) ||
             (!label(el) && el.type === 'submit' && pw.form);
-    });
+    }
+    var controls = 'button,ion-button,input[type=submit],input[type=button],[role=button],.login-btn,.login-button,.loginBtn,#loginBtn,#submitBtn,a';
+    var button = find(root, controls, loginLabel);
+    if (!button && pw.form) {
+        button = find(document, 'button[form],input[form]', function (el) {
+            return el.form === pw.form && loginLabel(el);
+        });
+    }
+    if (!button) button = find(root, 'div[class*=login],span[class*=login]', loginLabel);
+    if (button && button.form && button.form !== pw.form) return 'manual';
     if (!button || button.disabled || button.getAttribute('aria-disabled') === 'true' ||
         button.classList.contains('disabled') || button.classList.contains('button-disabled')) return 'waiting';
     if (button.formAction && button.hasAttribute('formaction') &&

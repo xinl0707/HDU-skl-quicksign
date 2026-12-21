@@ -43,8 +43,8 @@ internal class LoginSession(
     private var busy = false
     private var nextCheck = 0L
     private var attempts = 0
-    private var manualOnly = false
-    private var submitted = false
+    private val cycle = LoginCycle(credentials.credentialRevision(), credentials.autoLogin())
+    private fun currentCredentials() = cycle.matches(credentials.credentialRevision(), credentials.autoLogin())
     private var redirects = 0
     private var authPages = 0
     private var windowStart = 0L
@@ -67,14 +67,11 @@ internal class LoginSession(
         retry(text)
     }
 
-    private var revision = credentials.credentialRevision()
-    private var autoLogin = credentials.autoLogin()
-
     fun reset() {
+        // The guide can save credentials while this Activity stays resumed.
+        cycle.restart(credentials.credentialRevision(), credentials.autoLogin())
         navigating(null)
         DebugLog.info("登录", "重新检查会话")
-        manualOnly = false
-        submitted = false
         redirects = 0
         authPages = 0
         failures = 0
@@ -88,10 +85,8 @@ internal class LoginSession(
     fun resume() {
         active = true
         nextCheck = 0
-        val changed = revision != credentials.credentialRevision() || autoLogin != credentials.autoLogin()
-        revision = credentials.credentialRevision()
-        autoLogin = credentials.autoLogin()
-        if (changed && (isAuth(view.url) || blocked) && !credentials.needsSessionReset()) {
+        val changed = !currentCredentials()
+        if (changed && (isAuth(view.url) || blocked || cycle.manualOnly || !verified && isSite(view.url)) && !credentials.needsSessionReset()) {
             reset()
             view.loadUrl(SignInjector.HOME_URL)
         }
@@ -103,7 +98,7 @@ internal class LoginSession(
         blocked = false
         lastProbeAt = 0
         verified = false
-        nextCheck = 0
+        if (!cycle.submitted || !isAuth(url)) nextCheck = 0
         attempts = 0
         if (isSite(url)) DebugLog.info("登录", "开始加载签到页")
         if (!isAuth(url)) return
@@ -120,7 +115,7 @@ internal class LoginSession(
     }
 
     private fun handOff(reason: String, canRetry: Boolean = false) {
-        manualOnly = true
+        cycle.manualOnly = true
         DebugLog.warn("登录", reason)
         message(reason)
         manual()
@@ -128,15 +123,21 @@ internal class LoginSession(
     }
 
     fun check() {
-        if (!active || blocked || busy || SystemClock.elapsedRealtime() < nextCheck) return
+        if (!active || blocked || busy || credentials.needsSessionReset() ||
+            SystemClock.elapsedRealtime() < nextCheck) return
         val url = view.url
         when {
             isSite(url) -> {
                 if (lastProbeAt == 0L) lastProbeAt = SystemClock.elapsedRealtime()
                 evaluate(probe, ::onProbe)
             }
-            isAuth(url) && !manualOnly -> {
-                if (submitted) return handOff("已提交一次，请查看认证结果或手动完成验证")
+            isAuth(url) && !cycle.manualOnly -> {
+                if (!currentCredentials()) {
+                    reset()
+                    view.loadUrl(SignInjector.HOME_URL)
+                    return
+                }
+                if (cycle.submitted) return handOff("已提交登录，请查看认证结果或手动完成验证。", true)
                 if (!credentials.autoLogin()) return handOff("自动登录已关闭，请手动登录")
                 checkForm()
             }
@@ -153,8 +154,8 @@ internal class LoginSession(
             view.post {
                 if (page != generation) return@post
                 busy = false
-                if (!active || origin != view.url || !isAuth(view.url) || manualOnly ||
-                    revision != credentials.credentialRevision() || !credentials.autoLogin()) return@post
+                if (!active || origin != view.url || !isAuth(view.url) || cycle.manualOnly ||
+                    !currentCredentials() || !credentials.autoLogin()) return@post
                 if (user.isNullOrBlank() || password.isNullOrEmpty()) {
                     handOff("请在设置中补全数字杭电账号，或在网页手动登录。")
                     return@post
@@ -164,14 +165,14 @@ internal class LoginSession(
                     when (result) {
                         "ready" -> {
                             // Reserve the one click before a fast redirect can invalidate the JS callback.
-                            submitted = true
+                            cycle.submitted = true
                             nextCheck = SystemClock.elapsedRealtime() + 4000
                             progress("正在提交登录，请稍候…")
                             evaluate("$form($args, true)") { clicked ->
                                 when (clicked) {
                                     "submitted" -> Unit
                                     "waiting", "filled" -> {
-                                        submitted = false
+                                        cycle.submitted = false
                                         nextCheck = 0
                                         if (++attempts >= 15) handOff("表单仍在刷新，请点重试。", true)
                                     }
@@ -182,7 +183,10 @@ internal class LoginSession(
                         }
                         "challenge" -> handOff("请在网页完成验证码或二次验证。")
                         "rejected" -> handOff("认证未通过，请核对账号和网页提示。")
-                        "filled" -> progress("账号已填写，等待登录按钮就绪…")
+                        "filled" -> {
+                            attempts = 0
+                            progress("账号已填写，等待登录按钮就绪…")
+                        }
                         "waiting", "invalid" -> if (++attempts >= 15)
                             handOff("登录表单未就绪，可点重试或手动登录。", true)
                         "edited" -> handOff("已暂停自动填写，请继续手动登录。")
@@ -223,8 +227,8 @@ internal class LoginSession(
                 failures = 0
                 redirects = 0
                 authPages = 0
-                submitted = false
-                manualOnly = false
+                cycle.submitted = false
+                cycle.manualOnly = false
                 if (!verified || recovered) {
                     verified = true
                     flush()

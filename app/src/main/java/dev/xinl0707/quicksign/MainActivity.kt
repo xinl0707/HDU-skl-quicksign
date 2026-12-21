@@ -101,7 +101,6 @@ class MainActivity : ComponentActivity() {
     private lateinit var signPanel: LinearLayout
     private var signPanelWrap: ScrollView? = null   // 面板外层容器（隐藏它网页才真正全屏）
     private lateinit var panelCodeDisplay: LinearLayout   // 四位码槽容器（4 个独立槽）
-    private lateinit var codeLineViews: MutableList<View>       // 槽内横线（未输入时显示）
     private lateinit var codeDigitViews: MutableList<TextView>  // 槽内数字（输入时弹入）
     private lateinit var toggleWebBtn: Button
     private var signPanelShown = false
@@ -119,19 +118,15 @@ class MainActivity : ComponentActivity() {
     private var loadedSchedule: String? = null
     private var lastScheduleTickAt = 0L
 
-    // 大数字提示浮层（输码成功弹窗，非 toast）
+    // 提交状态与结果展示
     private lateinit var rootFrame: FrameLayout
-    private lateinit var bigOverlay: FrameLayout
-    private lateinit var bigCard: LinearLayout
-    private lateinit var bigCodeText: TextView
-    private lateinit var submitHint: TextView
     private lateinit var celebration: SignCelebration
     private lateinit var successBadge: View
     private lateinit var successCard: LinearLayout
     private var slowNotice = false
     private var previewActive = false
     private lateinit var successTitle: TextView
-    private var bigOverlayShown = false
+    private var codeSubmitting = false
 
     // 仅在学校详情页明确确认后展示成功结果。
     private var resultOverlay: FrameLayout? = null
@@ -175,6 +170,7 @@ class MainActivity : ComponentActivity() {
 
     private val handler = Handler(Looper.getMainLooper())
     private var pollRunning = false
+    private var pollEpoch = 0
     private var filling = false
     private var signReady = false
     private var prevSigned = false
@@ -231,7 +227,7 @@ class MainActivity : ComponentActivity() {
         onBackPressedDispatcher.addCallback(this) {
             when {
                 signResultShown -> dismissSignResultOverlay()
-                bigOverlayShown -> notice("正在核对结果，请稍候")
+                codeSubmitting -> notice("正在核对结果，请稍候")
                 invalidOverlay?.isShowing == true -> dismissInvalidOverlay()
                 !signPanelShown && ::webView.isInitialized && webView.canGoBack() &&
                     !LoginSession.isAuth(webView.url) -> webView.goBack()
@@ -318,7 +314,7 @@ class MainActivity : ComponentActivity() {
         // 回到主界面：用户手动暂停只对当前停留生效——离开界面再回来即自动恢复监听（声波条自动回到录音态）
         listenPaused = false
         // 回到首页键盘面板时才恢复自动监听（其余界面不监听）
-        if (signPanelShown) maybeAutoListen()
+        if (signPanelShown && !credStore.needsSessionReset()) maybeAutoListen()
         // 底部状态栏可见性按设置开关刷新（设置页切换后返回生效）
         statusWrap?.visibility = if (credStore.hideStatusBar() && loginNotice == null) View.GONE else View.VISIBLE
         // 首次引导完成后（引导进设置页 → 用户保存/返回主界面）：开始加载 WebView，
@@ -343,13 +339,13 @@ class MainActivity : ComponentActivity() {
         if (signResultShown || invalidShown || previewActive || submission != null) return
         previewActive = true
         stopListeningQuiet()
-        showBigCodeOverlay("0826")
+        beginCodeFeedback("0826")
         handler.postDelayed({
             if (previewActive) submissionMessage("等待学校确认")
         }, 920)
         handler.postDelayed({
             if (!previewActive) return@postDelayed
-            dismissBigCodeOverlay()
+            endCodeFeedback()
             if (isPaused || isDestroyed) {
                 previewActive = false
                 return@postDelayed
@@ -589,19 +585,15 @@ class MainActivity : ComponentActivity() {
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ))
 
-        // 四位码槽区：4 个独立槽（横线 + 数字），输码时数字逐个弹入、删除弹走——
-        // 签到台的视觉焦点，数字用强调色，横线用正文色（未输入时显示）
+        // Empty slots intentionally have no placeholder glyph.
         panelCodeDisplay = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
             visibility = View.GONE   // 签到界面加载完成（signReady）前隐藏，配合键盘区域的加载动画
         }
-        codeLineViews = mutableListOf()
         codeDigitViews = mutableListOf()
         for (i in 0 until 4) {
             val slot = FrameLayout(this).apply { background = roundedBg(LIGHT, 16) }
-            val line = View(this).apply { background = roundedBg(SUB, 3) }
-            slot.addView(line, FrameLayout.LayoutParams(dp(26), dp(3), Gravity.CENTER))
             val digit = TextView(this).apply {
                 textSize = 42f
                 setTextColor(ACCENT)
@@ -611,7 +603,6 @@ class MainActivity : ComponentActivity() {
                 visibility = View.INVISIBLE
             }
             slot.addView(digit, FrameLayout.LayoutParams(dp(52), dp(56), Gravity.CENTER))
-            codeLineViews.add(line)
             codeDigitViews.add(digit)
             panelCodeDisplay.addView(slot, LinearLayout.LayoutParams(dp(58), dp(58)).apply {
                 marginStart = dp(4)
@@ -772,7 +763,6 @@ class MainActivity : ComponentActivity() {
                 setOnClickListener {
                     visibility = View.GONE
                     loginNotice = null
-                    login.reset()
                     webView.stopLoading()
                     openAccount()
                 }
@@ -834,51 +824,7 @@ class MainActivity : ComponentActivity() {
             updateSpeechInfoRow()
         }
 
-        // Measure both cards during the first layout, before a time-sensitive submission.
-        bigOverlay = FrameLayout(this).apply {
-            visibility = View.INVISIBLE
-            isClickable = true
-            setBackgroundColor(0x73000000)
-        }
-        bigCard = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            background = roundedBg(CARD, 30)
-            setPadding(dp(24), dp(28), dp(24), dp(26))
-        }
-        bigCodeText = TextView(this).apply {
-            text = "0000"
-            textSize = 68f
-            setAutoSizeTextTypeUniformWithConfiguration(26, 68, 2, TypedValue.COMPLEX_UNIT_SP)
-            maxLines = 1
-            setTextColor(ACCENT)
-            gravity = Gravity.CENTER
-            letterSpacing = .09f
-            setTypeface(android.graphics.Typeface.DEFAULT_BOLD)
-        }
-        bigCard.addView(bigCodeText, LinearLayout.LayoutParams(-1, dp(92)))
-        val submitPulse = ProgressBar(this, null, android.R.attr.progressBarStyleSmall).apply {
-            indeterminateTintList = android.content.res.ColorStateList.valueOf(ACCENT)
-        }
-        bigCard.addView(submitPulse, LinearLayout.LayoutParams(dp(24), dp(24)))
-        submitHint = TextView(this).apply {
-            text = "正在填写签到码"
-            textSize = 16f
-            setTextColor(TEXT)
-            gravity = Gravity.CENTER
-            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
-            setPadding(0, dp(12), 0, 0)
-        }
-        bigCard.addView(submitHint, LinearLayout.LayoutParams(-1, -2))
-        bigOverlay.addView(bigCard, FrameLayout.LayoutParams(
-            minOf(resources.displayMetrics.widthPixels - dp(48), dp(348)), -2, Gravity.CENTER))
-        // 浮层加入最外层 FrameLayout（在主内容之上，全屏覆盖）
-        rootFrame.addView(root, FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
-        ))
-        rootFrame.addView(bigOverlay, FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
-        ))
+        rootFrame.addView(root, FrameLayout.LayoutParams(-1, -1))
 
         // 签到完成覆盖页：输码后 URL 跳 #/sign/in/detail（签到成功）自动弹出，
         // 全屏展示考勤统计（数据从网页正文解析），用户点"返回签到"关闭后回签到页继续签下一门
@@ -1397,51 +1343,43 @@ class MainActivity : ComponentActivity() {
 
     /** 「查看网页」与「返回签到页」切换 */
     private fun toggleWebView() {
+        if (codeSubmitting) return
         if (signPanelShown) showWebOnly() else showSignPanel()
     }
 
-    private fun showBigCodeOverlay(code: String) {
-        bigOverlay.animate().cancel()
-        bigCard.animate().cancel()
-        bigOverlayShown = true
+    // Keep the keyboard in place and reuse the heading instead of covering the keys.
+    private fun beginCodeFeedback(code: String) {
+        codeSubmitting = true
         slowNotice = false
-        bigCodeText.text = code
-        submitHint.animate().cancel()
-        submitHint.alpha = 1f
-        submitHint.translationY = 0f
-        submitHint.text = if (previewActive) "演示 · 正在填写签到码" else "正在填写签到码"
-        bigOverlay.alpha = 0f
-        bigOverlay.visibility = View.VISIBLE
-        bigCard.scaleX = .86f
-        bigCard.scaleY = .86f
-        val offset = if (panelCodeDisplay.isShown && panelCodeDisplay.height > 0) {
-            val pos = IntArray(2)
-            panelCodeDisplay.getLocationInWindow(pos)
-            val center = pos[1] + panelCodeDisplay.height / 2
-            rootFrame.getLocationInWindow(pos)
-            (center - pos[1] - rootFrame.height / 2).coerceIn(-dp(96), dp(96))
-        } else dp(28)
-        bigCard.translationY = offset.toFloat()
-        bigOverlay.animate().alpha(1f).setDuration(190).setInterpolator(easeOut).start()
-        bigCard.animate().translationY(0f).scaleX(1f).scaleY(1f)
-            .setInterpolator(easeOut).setDuration(310).start()
+        manualCode = code
+        updatePanelDisplay()
+        setKeysEnabled(false)
+        submissionMessage("正在填写签到码")
+    }
+
+    private fun setKeysEnabled(enabled: Boolean) {
+        panelKeyGrid?.let { grid ->
+            for (i in 0 until grid.childCount) grid.getChildAt(i).isEnabled = enabled
+        }
     }
 
     private fun submissionMessage(message: String) {
         val label = if (previewActive) "演示 · $message" else message
-        if (!bigOverlayShown || submitHint.text == label) return
-        submitHint.text = label
-        submitHint.arrive()
+        if (!codeSubmitting || panelTitleText.text == label) return
+        panelTitleText.text = label
+        panelTitleText.setTextColor(ACCENT)
+        panelTitleText.arrive()
+        statusText.text = label
     }
 
-    private fun dismissBigCodeOverlay() {
-        if (!bigOverlayShown) return
-        bigOverlayShown = false
-        bigCard.animate().cancel()
-        bigCard.animate().scaleX(.94f).scaleY(.94f).translationY(-dp(10).toFloat()).setDuration(165).start()
-        bigOverlay.animate().alpha(0f).setDuration(180).withEndAction {
-            if (!bigOverlayShown) bigOverlay.visibility = View.INVISIBLE
-        }.start()
+    private fun endCodeFeedback() {
+        if (!codeSubmitting) return
+        codeSubmitting = false
+        setKeysEnabled(true)
+        manualCode = ""
+        updatePanelDisplay()
+        panelTitleText.text = if (signReady) "签到就绪" else "正在连接"
+        panelTitleText.setTextColor(TEXT)
     }
 
     /** 切到网页（面板整体隐藏，网页全屏）；顶部显示「返回签到」按钮 */
@@ -1458,12 +1396,11 @@ class MainActivity : ComponentActivity() {
         toggleWebBtn.text = "返回签到页"
     }
 
-    /** 刷新四位码槽：已输入位显示数字（弹入动效）+ 横线隐去，未输入位显示横线 */
+    /** Empty slots retain their rounded background. */
     private fun updatePanelDisplay() {
         for (i in 0 until 4) {
             val ch = if (i < manualCode.length) manualCode[i].toString() else ""
             val d = codeDigitViews[i]
-            val l = codeLineViews[i]
             if (ch.isEmpty()) {
                 if (d.visibility != View.VISIBLE || d.tag == "leaving") continue
                 d.tag = "leaving"
@@ -1475,13 +1412,8 @@ class MainActivity : ComponentActivity() {
                             d.tag = null
                         }
                     }.start()
-                l.animate().cancel()
-                l.scaleX = .25f
-                l.animate().alpha(1f).scaleX(1f).setDuration(135).setInterpolator(easeOut).start()
             } else if (d.tag == "leaving" || d.visibility != View.VISIBLE || d.text.toString() != ch) {
                 d.tag = null
-                l.animate().cancel()
-                l.animate().alpha(0f).scaleX(.25f).setDuration(90).start()
                 d.animate().cancel()
                 d.text = ch
                 d.visibility = View.VISIBLE
@@ -1500,9 +1432,10 @@ class MainActivity : ComponentActivity() {
      * 网页未就绪时先缓存，就绪后自动补输；del/clear 就地编辑。
      */
     private fun onPanelKey(d: String) {
-        if (previewActive || submission != null || bigOverlayShown || invalidShown || signResultShown) return
+        if (previewActive || submission != null || codeSubmitting || invalidShown || signResultShown) return
         when (d) {
             "del" -> {
+                pendingPanelCode = ""
                 if (manualCode.isNotEmpty()) manualCode = manualCode.dropLast(1)
                 updatePanelDisplay()
                 return
@@ -1519,9 +1452,6 @@ class MainActivity : ComponentActivity() {
         updatePanelDisplay()
         if (manualCode.length == 4) {
             val code = manualCode
-            manualCode = ""
-            // Submit immediately. Let the last digit finish underneath the entering card.
-            handler.postDelayed({ if (manualCode.isEmpty()) updatePanelDisplay() }, 250)
             addSpeechInfo("输入", "输满 $code，准备提交")
             if (signReady) {
                 // 网页就绪：整体注入（jsFillCode 盲输，可靠），成功后自动切网页显示结果
@@ -1537,7 +1467,7 @@ class MainActivity : ComponentActivity() {
 
     /** 网页就绪后，把面板上提前输满的码补注入（网页加载慢的容错） */
     private fun flushPendingPanelInput() {
-        if (previewActive || !signPanelShown || !signReady || submission != null) return
+        if (previewActive || !signPanelShown || !signReady || submission != null || invalidShown || signResultShown) return
         if (pendingPanelCode.isEmpty()) return
         val code = pendingPanelCode
         pendingPanelCode = ""
@@ -1551,30 +1481,54 @@ class MainActivity : ComponentActivity() {
 
     private fun openAccount() {
         if (resettingSession) return
+        login.reset()
+        pollEpoch++
+        pollRunning = false
+        documentReady = false
+        loginFlowPending = true
+        pageGeneration++
         if (!credStore.needsSessionReset()) {
             webView.loadUrl(SignInjector.HOME_URL)
             return
         }
         finishSubmission(SignRecord.STATUS_INVALID)
-        dismissBigCodeOverlay()
+        endCodeFeedback()
         hideResultWaiting()
         resettingSession = true
+        stopListeningQuiet()
         signReady = false
+        prevSigned = false
+        requestedLocation = false
         pendingPanelCode = ""
         manualCode = ""
-        documentReady = false
-        pageGeneration++
-        login.reset()
-        statusText.text = "正在切换登录会话…"
-        webView.stopLoading()
-        webView.loadUrl("about:blank")
+        updatePanelDisplay()
+        retryLogin.visibility = View.GONE
+        statusText.text = "正在清除网页数据…"
+        // Detach the old document before clearing storage. A new WebView also resets
+        // sessionStorage, form flags, back history and pending requests from the previous login.
+        val old = webView
+        val parent = old.parent as ViewGroup
+        val index = parent.indexOfChild(old)
+        val params = old.layoutParams
+        val visible = old.visibility
+        old.stopLoading()
+        old.webChromeClient = null
+        old.webViewClient = WebViewClient()
+        old.clearCache(true)
+        old.clearFormData()
+        parent.removeView(old)
+        old.destroy()
+        webView = WebView(this).apply { visibility = visible }
+        parent.addView(webView, index, params)
+        setupWebView()
         android.webkit.WebStorage.getInstance().deleteAllData()
         android.webkit.CookieManager.getInstance().removeAllCookies {
             if (isDestroyed || isFinishing) return@removeAllCookies
             resettingSession = false
             credStore.setSessionReset(false)
             LoginSession.flush()
-            webView.clearHistory()
+            if (!isPaused) login.resume()
+            statusText.text = "正在重新登录数字杭电…"
             webView.loadUrl(SignInjector.HOME_URL)
         }
     }
@@ -1673,10 +1627,11 @@ class MainActivity : ComponentActivity() {
             }
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                if (view !== webView || resettingSession) return
                 pageGeneration++
                 documentReady = false
                 signReady = false
-                if (resettingSession || url == "about:blank") return
+                if (url == "about:blank") return
                 retryLogin.visibility = View.GONE
                 loginNotice = null
                 val auth = LoginSession.isAuth(url)
@@ -1687,19 +1642,21 @@ class MainActivity : ComponentActivity() {
                         finishSubmission(SignRecord.STATUS_INVALID)
                         invalidShown = false
                         invalidOverlay?.dismiss()
-                        dismissBigCodeOverlay()
+                        endCodeFeedback()
                         hideResultWaiting()
                         DebugLog.warn("登录", "签到期间需要重新认证，请在登录后核对结果")
                     }
                 }
                 statusText.text = if (auth) "正在连接数字杭电…" else "正在检查登录状态…"
-                // 新页面加载：标题回"加载中…"，四位横线与键盘未就绪，恢复加载动画
-                panelTitleText.text = if (auth) "正在登录" else "正在连接"
-                panelTitleText.setTextColor(SUB)
-                panelKeyGrid?.visibility = View.GONE
-                panelCodeDisplay.visibility = View.GONE
-                loadingBar?.reveal(true)
-                locLoadingBar?.visibility = View.GONE
+                if (!codeSubmitting) {
+                    // 新页面加载：标题回"加载中…"，四位横线与键盘未就绪，恢复加载动画
+                    panelTitleText.text = if (auth) "正在登录" else "正在连接"
+                    panelTitleText.setTextColor(SUB)
+                    panelKeyGrid?.visibility = View.GONE
+                    panelCodeDisplay.visibility = View.GONE
+                    loadingBar?.reveal(true)
+                    locLoadingBar?.visibility = View.GONE
+                }
                 filling = false
                 signPageFirstSeenAt = 0L
                 login.navigating(url)
@@ -1726,13 +1683,15 @@ class MainActivity : ComponentActivity() {
             }
 
             override fun onPageCommitVisible(view: WebView, url: String) {
-                if (resettingSession || url != view.url || url == "about:blank") return
+                if (resettingSession || view !== webView || url == "about:blank" ||
+                    url.substringBefore('#') != view.url?.substringBefore('#')) return
                 documentReady = true
                 if (pollRunning) login.check() else startPolling()
             }
 
             override fun onPageFinished(view: WebView, url: String) {
-                if (resettingSession || url != view.url || url == "about:blank") return
+                if (resettingSession || view !== webView || url == "about:blank" ||
+                    url.substringBefore('#') != view.url?.substringBefore('#')) return
                 if (!documentReady) onPageCommitVisible(view, url)
                 if (LoginSession.isSite(url)) DebugLog.info("登录", "签到网站加载完成")
             }
@@ -1813,25 +1772,25 @@ class MainActivity : ComponentActivity() {
     private fun startPolling() {
         if (pollRunning) return
         pollRunning = true
-        pollTick()
+        pollTick(pollEpoch)
     }
 
-    private fun pollTick() {
-        if (!pollRunning) return
-        if (!documentReady || isPaused) {
-            handler.postDelayed({ pollTick() }, POLL_INTERVAL)
+    private fun pollTick(epoch: Int) {
+        if (!pollRunning || epoch != pollEpoch) return
+        if (resettingSession || !documentReady || isPaused) {
+            handler.postDelayed({ pollTick(epoch) }, POLL_INTERVAL)
             return
         }
         val curUrl = webView.url ?: ""
         login.check()
         if (!LoginSession.isSite(curUrl)) {
-            handler.postDelayed({ pollTick() }, POLL_INTERVAL)
+            handler.postDelayed({ pollTick(epoch) }, POLL_INTERVAL)
             return
         }
         // 签到面板显示时，非签到路由整页导航回签到页（SPA 从 #/sign/in 初始化，登录态在 cookie，稳定停留；
         // 节流 2 秒 + 10 秒内最多 3 次，防站点路由再次拉回造成无限重载；
         // 已签到成功(prevSigned)时不触发，避免冲掉签到完成状态）
-        if (login.verified && signPanelShown && !prevSigned) {
+        if (login.verified && signPanelShown && !prevSigned && submission == null) {
             val u = curUrl
             val onWrongRoute = u.contains("hdu.edu.cn") && u.contains("#/") && !u.contains("#/sign/")
             if (onWrongRoute) {
@@ -1852,7 +1811,7 @@ class MainActivity : ComponentActivity() {
         val pending = submission
         evalJs(SignInjector.JS_DETECT_STATE) { raw ->
             if (page != pageGeneration || pending !== submission || isPaused || !LoginSession.isSite(webView.url)) {
-                handler.postDelayed({ pollTick() }, POLL_INTERVAL)
+                handler.postDelayed({ pollTick(epoch) }, POLL_INTERVAL)
                 return@evalJs
             }
             handleState(raw)
@@ -1863,7 +1822,7 @@ class MainActivity : ComponentActivity() {
                 lastScheduleTickAt = System.currentTimeMillis()
                 updateCourseDisplay()
             }
-            handler.postDelayed({ pollTick() }, POLL_INTERVAL)
+            handler.postDelayed({ pollTick(epoch) }, POLL_INTERVAL)
         }
     }
 
@@ -1922,7 +1881,7 @@ class MainActivity : ComponentActivity() {
                     showSignPanel()
                 }
                 dismissSplash() // 页面就绪：启动层提前淡出（无需等满 1.6 秒）
-                if (filling || invalidShown || signResultShown) return
+                if (codeSubmitting || filling || invalidShown || signResultShown) return
                 if (!resultWaiting) {
                 // Resolve the state once per poll so an unchanged screen never restarts its entrance.
                 loadingBar?.reveal(false)
@@ -1987,6 +1946,8 @@ class MainActivity : ComponentActivity() {
     private fun submitCode(code: String, source: String = SignRecord.METHOD_MANUAL, asrText: String = "", asrNote: String = "") {
         if (previewActive || submission != null || invalidShown || signResultShown || isPaused || !code.matches(Regex("[0-9]{4}"))) return
         if (!signReady || !LoginSession.isSite(webView.url)) {
+            manualCode = ""
+            updatePanelDisplay()
             toast("签到页尚未就绪，请稍候再输入")
             return
         }
@@ -2001,8 +1962,8 @@ class MainActivity : ComponentActivity() {
         opLog("提交", "正在提交（${if (source == SignRecord.METHOD_VOICE) "语音" else "手动"}）")
         statusText.text = "正在向网页填写签到码…"
         addSpeechInfo("输入", "自动输入 $code")
-        // 提交阶段只展示输入进度，收到学校确认后再播放庆祝动画。
-        showBigCodeOverlay(code)
+        // 复用标题展示进度，保留键盘和四位码。
+        beginCodeFeedback(code)
         evalJs(SignInjector.jsFillCode(code)) { pollFillResult(current, 0) }
     }
 
@@ -2070,7 +2031,7 @@ class MainActivity : ComponentActivity() {
         opLog("提交", "学校已确认签到完成")
         invalidShown = false
         invalidOverlay?.dismiss()
-        dismissBigCodeOverlay()
+        endCodeFeedback()
         hideResultWaiting()
         vibrateHeavy()
         resultCourseText?.text = data.course.ifBlank { "学校已确认签到" }
@@ -2084,10 +2045,6 @@ class MainActivity : ComponentActivity() {
         submissionMessage(message)
         if (resultWaiting) return
         resultWaiting = true
-        panelKeyGrid?.visibility = View.GONE
-        panelCodeDisplay.visibility = View.GONE
-        panelTitleText.text = "正在签到"
-        panelTitleText.setTextColor(ACCENT)
     }
 
     /** 结果判定结束：收起转圈（键盘恢复由签到页状态机处理），大标题回到就绪文案 */
@@ -2101,7 +2058,7 @@ class MainActivity : ComponentActivity() {
     private fun showInvalidOverlay(title: String, message: String) {
         if (invalidOverlay?.isShowing == true) return
         invalidShown = true
-        dismissBigCodeOverlay()
+        endCodeFeedback()
         hideResultWaiting()
         vibrateDouble()
         statusText.text = title
