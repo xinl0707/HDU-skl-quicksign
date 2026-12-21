@@ -16,10 +16,10 @@ import javax.crypto.spec.GCMParameterSpec
  * 使用 Android Keystore 生成 AES-256 密钥，AES/GCM 加密后再写入 SharedPreferences，
  * 密钥不出安全芯片，即使设备被 root 也无法直接读出明文密码。
  */
-class CredentialStore(context: Context) {
+class CredentialStore(context: Context, accountId: String = "") {
 
     private val prefs: SharedPreferences =
-        context.getSharedPreferences("quicksign_creds", Context.MODE_PRIVATE)
+        context.getSharedPreferences("quicksign_creds" + accountId, Context.MODE_PRIVATE)
 
     private val keyAlias = "quicksign_master_key"
 

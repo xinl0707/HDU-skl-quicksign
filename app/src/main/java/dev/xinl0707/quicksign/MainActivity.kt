@@ -503,6 +503,12 @@ class MainActivity : ComponentActivity() {
         titleBar.addView(updateBadge, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT, dp(28)
         ).apply { rightMargin = dp(8) })
+        titleBar.addView(button("多账号", LIGHT, ACCENT).apply {
+            setOnClickListener {
+                if (!codeSubmitting && !previewActive)
+                    startActivity(Intent(this@MainActivity, MultiAccountActivity::class.java))
+            }
+        }, LinearLayout.LayoutParams(dp(76), dp(48)).apply { rightMargin = dp(6) })
         titleBar.addView(settingsBtn, LinearLayout.LayoutParams(dp(64), dp(48)))
         root.addView(titleBar)
         pageProgress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {

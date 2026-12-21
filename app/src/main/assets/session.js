@@ -44,6 +44,10 @@
                     } catch (_) { return 'invalid'; }
                 }
                 if (body.success === false || Number(body.code) >= 400) return 'invalid';
+                const expected = /*expectedUser*/ null;
+                const info = body.data || body;
+                const number = info.studentNo || info.studentNumber || info.xh;
+                if (expected && number && String(number).trim() !== expected) return 'mismatch';
                 return 'ok';
             });
         });

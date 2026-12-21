@@ -77,7 +77,8 @@ test('captcha, cross-origin form and manual edits prevent submission', () => {
     assert.equal(r.button.clicks, 0);
 });
 
-async function probe(token, replies) {
+async function probe(token, replies, user = null) {
+    const script = session.replace('/*expectedUser*/ null', JSON.stringify(user));
     const calls = [];
     const ctx = {
         window: {}, URL, location: { origin: 'https://skl.hdu.edu.cn' },
@@ -88,10 +89,10 @@ async function probe(token, replies) {
             return { status, json: async () => body };
         }
     };
-    assert.equal(runInNewContext(session, ctx), 'pending');
-    assert.equal(runInNewContext(session, ctx), 'pending');
+    assert.equal(runInNewContext(script, ctx), 'pending');
+    assert.equal(runInNewContext(script, ctx), 'pending');
     await new Promise(resolve => setImmediate(resolve));
-    return { result: runInNewContext(session, ctx), calls };
+    return { result: runInNewContext(script, ctx), calls };
 }
 
 test('reuse session and keep token intact, only one in-flight request', async () => {
@@ -168,4 +169,14 @@ test('API-level rejection on HTTP 200 still requires authentication', async () =
     const result = await probe('expired', [[200, { code: 401 }], [200, { code: 401, data: { url } }]]);
     assert.equal(result.result, 'login:' + url);
     assert.equal(result.calls.length, 2);
+});
+
+test('independent profiles reject a conflicting school number', async () => {
+    const student = {data: {studentNo: "1001"}};
+    const [a, b] = await Promise.all([
+        probe('one', [[200, student]], '1001'),
+        probe('two', [[200, student]], '1002')
+    ]);
+    assert.equal(a.result, 'ok');
+    assert.equal(b.result, 'mismatch');
 });

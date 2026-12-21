@@ -14,7 +14,8 @@ internal class LoginSession(
     private val message: (String) -> Unit,
     private val manual: () -> Unit,
     private val retry: (String) -> Unit,
-    private val authenticated: () -> Unit
+    private val authenticated: () -> Unit,
+    private val isolatedUser: String? = null
 ) {
     companion object {
         private fun host(url: String?): String? {
@@ -35,7 +36,11 @@ internal class LoginSession(
     }
 
     private fun script(name: String) = view.context.assets.open(name).bufferedReader().use { it.readText() }
-    private val probe by lazy { script("session.js") }
+    private val probe by lazy {
+        val source = script("session.js")
+        if (isolatedUser == null) source else source.replace("/*expectedUser*/ null", JSONObject.quote(isolatedUser))
+    }
+    private fun resetPending() = isolatedUser == null && credentials.needsSessionReset()
     private val form by lazy { script("login.js") }
     var verified = false
         private set
@@ -79,14 +84,14 @@ internal class LoginSession(
 
     fun pause() {
         active = false
-        flush()
+        if (isolatedUser == null) flush()
     }
 
     fun resume() {
         active = true
         nextCheck = 0
         val changed = !currentCredentials()
-        if (changed && (isAuth(view.url) || blocked || cycle.manualOnly || !verified && isSite(view.url)) && !credentials.needsSessionReset()) {
+        if (changed && (isAuth(view.url) || blocked || cycle.manualOnly || !verified && isSite(view.url)) && !resetPending()) {
             reset()
             view.loadUrl(SignInjector.HOME_URL)
         }
@@ -123,7 +128,7 @@ internal class LoginSession(
     }
 
     fun check() {
-        if (!active || blocked || busy || credentials.needsSessionReset() ||
+        if (!active || blocked || busy || resetPending() ||
             SystemClock.elapsedRealtime() < nextCheck) return
         val url = view.url
         when {
@@ -218,6 +223,10 @@ internal class LoginSession(
                 if (now - lastProbeAt > 9000) failed("登录状态检查超时，请检查网络后重试。")
                 return
             }
+            result == "mismatch" -> {
+                verified = false
+                failed("学校返回的学号与所选账号不符，请重新登录")
+            }
             result == "ok" -> {
                 val seconds = (now - lastProbeAt) / 1000.0
                 lastProbeAt = 0
@@ -231,7 +240,7 @@ internal class LoginSession(
                 cycle.manualOnly = false
                 if (!verified || recovered) {
                     verified = true
-                    flush()
+                    if (isolatedUser == null) flush()
                     authenticated()
                 }
             }

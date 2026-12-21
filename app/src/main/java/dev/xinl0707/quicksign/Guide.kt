@@ -105,6 +105,7 @@ internal fun Guide(
                     GuideStep.TOOLS -> {
                         GuideItem("顶部 · 当前状态", "先看是否显示「签到就绪」。定位中请稍候，遇到验证码点「查看网页」。右上角「设置」可管理账号。")
                         HomeSample()
+                        GuideItem("多账号", "默认只选主账号。勾选要登录的账号，分别完成身份验证，全部就绪后输入一次四位码。仅限本人到课使用。")
                         GuideItem("键盘 · 输入与确认", "「退格」删除最后一位，「清除」重新输入。输入第 4 位后自动提交。确认弹窗下方保留键盘，等待时按键暂时锁定。")
                         GuideItem("下方 · 网页与记录", "「查看网页」打开学校原页面，「返回签到页」回到键盘。「查看记录」可回看本机结果并导出报告。超时请先核对学校考勤。")
                         GuideItem("声波与课表", "声波跳动时正在录音，点一下暂停，再点恢复。展开识别信息可看转写。在「设置 → 课表」导入 ICS 文件，首页会显示当前课和下一节课。")
@@ -211,14 +212,15 @@ private fun MiMoSetup(
 }
 
 @Composable
-private fun AccountSetup(save: suspend (String, String) -> Boolean, back: () -> Unit, done: () -> Unit) {
+internal fun AccountSetup(save: suspend (String, String) -> Boolean, back: () -> Unit, done: () -> Unit,
+    multi: Boolean = false, initialUser: String = "") {
     val colors = MiuixTheme.colorScheme
-    var user by remember { mutableStateOf("") }
+    var user by remember { mutableStateOf(initialUser) }
     var password by remember { mutableStateOf("") }
     var error by remember { mutableStateOf("") }
     var saving by remember { mutableStateOf(false) }
-    Text("登录数字杭电", fontSize = 27.sp, fontWeight = FontWeight.Bold, color = colors.onBackground)
-    Text("仅在点保存后，应用才会加密保存学号和密码，并开启自动登录。可随时在「设置 → 账号」关闭。",
+    Text(if (multi) "保存签到账号" else "登录数字杭电", fontSize = 27.sp, fontWeight = FontWeight.Bold, color = colors.onBackground)
+    Text(if (multi) "学号和密码将加密保存在本机。仅在勾选并开始登录后使用，验证码由本人完成。" else "仅在点保存后，应用才会加密保存学号和密码，并开启自动登录。可随时在「设置 → 账号」关闭。",
         color = colors.onSurfaceVariantSummary, lineHeight = 22.sp)
     @Composable fun field(title: String, value: String, secret: Boolean, change: (String) -> Unit) {
         Text(title, color = colors.onBackground, fontWeight = FontWeight.Bold)
@@ -233,7 +235,7 @@ private fun AccountSetup(save: suspend (String, String) -> Boolean, back: () -> 
     field("学号", user, false) { user = it }
     field("数字杭电密码", password, true) { password = it }
     if (error.isNotEmpty()) Text(error, color = colors.error)
-    GuideAction(if (saving) "正在保存…" else "保存并登录", true) {
+    GuideAction(if (saving) "正在保存…" else if (multi) "保存账号" else "保存并登录", true) {
         if (user.isBlank() || password.isEmpty()) error = "请填写学号和密码"
         else if (!saving) saving = true
     }
@@ -242,11 +244,11 @@ private fun AccountSetup(save: suspend (String, String) -> Boolean, back: () -> 
         LaunchedEffect(Unit) {
             if (save(user.trim(), password)) done()
             else {
-                error = "未能保存账号，请重试或返回选择网页登录。"
+                error = if (multi) "请检查学号是否重复，或稍后重试。" else "未能保存账号，请重试或返回选择网页登录。"
                 saving = false
             }
         }
-    } else GuideAction("返回选择登录方式", false, back)
+    } else GuideAction(if (multi) "返回账号列表" else "返回选择登录方式", false, back)
 }
 
 @Composable
@@ -264,7 +266,7 @@ private fun GuideItem(title: String, body: String, request: (() -> Unit)? = null
 }
 
 @Composable
-private fun GuideAction(title: String, primary: Boolean, action: () -> Unit) {
+internal fun GuideAction(title: String, primary: Boolean, action: () -> Unit) {
     val colors = MiuixTheme.colorScheme
     Text(title, modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp))
         .background(if (primary) colors.primary else colors.primary.copy(alpha = .1f))

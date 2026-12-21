@@ -9,11 +9,11 @@ android {
     compileSdk = 37
 
     defaultConfig {
-        applicationId = "dev.xinl0707.quicksign"
+        applicationId = "dev.xinl0707.quicksign.multi"
         minSdk = 26
         targetSdk = 37
-        versionCode = 115
-        versionName = "3.2.12"
+        versionCode = 123
+        versionName = "3.2.20-multi"
     }
 
     buildTypes {
@@ -31,6 +31,7 @@ android {
 }
 
 dependencies {
+    implementation("androidx.webkit:webkit:1.14.0")
     testImplementation("junit:junit:4.13.2")
     implementation("androidx.activity:activity-compose:1.12.4")
     implementation("androidx.compose.foundation:foundation:1.10.3")

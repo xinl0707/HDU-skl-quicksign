@@ -176,7 +176,7 @@ class SignRecordDetailActivity : androidx.activity.ComponentActivity() {
 
         // ========== 签到信息卡 ==========
         val signBlock = block("签到信息")
-        val methodText = if (rec.method == SignRecord.METHOD_VOICE) "语音签到（MIMO 识别）" else "键盘签到（手动输入）"
+        val methodText = if (rec.method == SignRecord.METHOD_VOICE) "语音签到（MIMO 识别）" else if (rec.note.startsWith("多账号 · ")) rec.note else "键盘签到（手动输入）"
         val submitText = if (rec.tsSubmit > 0) secFmt.format(Date(rec.tsSubmit)) else "—"
         val resultText = if (rec.tsResult > 0) secFmt.format(Date(rec.tsResult)) else "—"
         // 语音签到：插入「识别依据」块——完整 MIMO 转写原文 + 判定过程说明 + 醒目提取结果
