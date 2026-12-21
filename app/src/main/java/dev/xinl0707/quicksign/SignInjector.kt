@@ -30,7 +30,18 @@ object SignInjector {
           var hash = window.location.hash || '';
           var signed = /^#\/sign\/in\/detail\/?(?:[?]|$)/.test(hash);
           var detail = signed && document.body ? document.body.innerText.slice(0, 12000) : '';
-          return JSON.stringify({sign: sign, sign2: sign2, loc: loc, signed: signed, detail: detail});
+          var run = window.__quickSignRun;
+          var rejected = '';
+          if (hash.split('?')[0] === '#/sign/in' && run && run.lastKey) {
+            var alert = document.querySelector('.van-toast, [role="alert"]');
+            if (alert && alert !== run.previousAlert && alert.getClientRects().length) {
+              var message = (alert.innerText || '').trim();
+              if (['签到码错误','签到码无效','签到失败'].includes(message)) rejected = message;
+            }
+          }
+          return JSON.stringify({rejected: rejected, sign: sign, sign2: sign2, loc: loc, signed: signed, detail: detail,
+            fillError: window.__fillDone === 'fail' ? String(window.__fillFail || '') : '',
+            filled: window.__fillDone === true});
         })()
     """.trimIndent()
 
@@ -156,6 +167,10 @@ object SignInjector {
                   window.__fillDone = 'fail';
                   window.__fillFail = 'no-key:' + d;
                   return;
+                }
+                if (i === code.length - 1) {
+                  run.previousAlert = document.querySelector('.van-toast, [role="alert"]');
+                  run.lastKey = true;
                 }
                 pressKey(key);
                 i++;

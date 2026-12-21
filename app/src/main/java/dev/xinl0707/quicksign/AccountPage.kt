@@ -34,14 +34,15 @@ internal class AccountPage(
         private set
     var ready by mutableStateOf(false)
         private set
-    var finished by mutableStateOf(false)
+    var outcome by mutableStateOf<BatchOutcome?>(null)
         private set
+    val finished get() = outcome != null
     private var attempt: SignAttempt? = null
     private var epoch = 0
     private var checking = false
     private var closed = false
     private var active = false
-    private val started = SystemClock.elapsedRealtime()
+    private var started = SystemClock.elapsedRealtime()
     private var loginError = false
     private var lastReady = 0L
     private val login = LoginSession(view, credentials,
@@ -74,6 +75,10 @@ internal class AccountPage(
                     epoch++
                     checking = false
                     ready = false
+                    if (attempt != null && LoginSession.isAuth(url)) {
+                        allowLateCheck = false
+                        finish(BatchOutcome.UNKNOWN, "登录已过期，请核对学校记录")
+                    }
                     if (attempt == null) { loginError = false; login.navigating(url) }
                 }
                 override fun onReceivedError(v: WebView, req: WebResourceRequest, error: WebResourceError) {
@@ -109,74 +114,125 @@ internal class AccountPage(
     private fun onForm() = LoginSession.isSite(view.url) &&
         view.url?.substringAfter('#', "")?.substringBefore('?') == "/sign/in"
 
+    private var receipt = RecordRepository(host).Receipt()
+    private var checkStarted = 0L
+    private var nextProbe = 0L
+    private var allowLateCheck = true
+
+    fun reload() {
+        if (closed || (attempt != null && outcome?.retryable != true)) return
+        epoch++
+        checking = false
+        ready = false
+        lastReady = 0
+        started = SystemClock.elapsedRealtime()
+        loginError = false
+        attempt = null
+        outcome = null
+        nextProbe = 0L
+        allowLateCheck = true
+        receipt = RecordRepository(host).Receipt()
+        status = "正在重新打开签到页"
+        login.reset()
+        if (active) login.resume()
+        view.stopLoading()
+        view.loadUrl(SignInjector.HOME_URL)
+    }
+
     fun tick() {
-        if (closed || !active || finished) return
+        if (closed || !active || (finished && outcome != BatchOutcome.UNKNOWN)) return
         val now = SystemClock.elapsedRealtime()
         val current = attempt
-        if (current != null && now - current.elapsedStart >= 20000) {
-            finish(SignRecord.STATUS_INVALID, "未收到确认，请核对网页")
+        val elapsed = now - (current?.elapsedStart ?: now)
+        if (current != null && !finished && elapsed >= 23000) {
+            finish(BatchOutcome.UNKNOWN, "未收到确认，请查看学校记录")
             return
         }
         if (current == null) {
             login.check()
             if (!login.verified || !onForm() || now - lastReady > 1800) ready = false
-            if (!login.verified) {
+            if (!login.verified || loginError) {
                 if (!loginError && now - started > 25000) status = "请打开网页检查登录或完成验证"
                 return
             }
+        } else if (!LoginSession.isSite(view.url)) {
+            if (!finished && (LoginSession.isAuth(view.url) || elapsed >= 20000))
+                finish(BatchOutcome.UNKNOWN, "页面已离开签到系统，请核对考勤")
+            return
         }
-        if (checking || !LoginSession.isSite(view.url)) return
+        if (!allowLateCheck || now < nextProbe || !LoginSession.isSite(view.url)) return
+        if (checking && now - checkStarted < 1800) return
+        checkStarted = now
         checking = true
-        val version = epoch
+        val version = ++epoch
         view.evaluateJavascript(SignInjector.JS_DETECT_STATE) { raw ->
-            if (closed || version != epoch || finished) return@evaluateJavascript
+            if (closed || version != epoch) return@evaluateJavascript
             checking = false
             if (current !== attempt || !active || !LoginSession.isSite(view.url)) return@evaluateJavascript
             val state = runCatching { JSONObject(JSONTokener(raw).nextValue() as String) }.getOrNull()
             if (current == null) {
                 val form = state?.optBoolean("sign") == true
-                val locating = form && !state!!.optBoolean("loc")
-                ready = onForm() && login.verified && !locating && (form || state?.optBoolean("sign2") == true)
+                val locating = form && state?.optBoolean("loc") != true
+                ready = onForm() && login.verified && !loginError && !locating &&
+                    (form || state?.optBoolean("sign2") == true)
                 status = when {
-                    ready -> { lastReady = SystemClock.elapsedRealtime(); "签到就绪" }
+                    ready -> { lastReady = SystemClock.elapsedRealtime(); "已就绪" }
                     locating -> "等待定位，请检查精确位置权限"
-                    else -> "请打开网页核对签到页面"
+                    else -> "请查看网页，或重新打开签到页"
                 }
-            } else if (state?.optBoolean("signed") == true) {
-                val detail = state.optString("detail")
-                val data = Attendance.confirmed(detail)
-                when {
-                    Attendance.rejected(detail) -> finish(SignRecord.STATUS_REJECTED, "学校提示签到失败")
-                    data != null -> finish(SignRecord.STATUS_SUCCESS, "签到完成  " + data.course, data)
-                    else -> status = "正在核对学校结果"
+                return@evaluateJavascript
+            }
+            if (finished) nextProbe = now + 1600
+            val detail = when {
+                state?.optBoolean("signed") == true -> state.optString("detail")
+                onForm() -> state?.optString("rejected").orEmpty()
+                else -> ""
+            }
+            val failure = if (onForm()) state?.optString("fillError").orEmpty() else ""
+            when (BatchOutcome.resolve(detail, failure, elapsed, finished)) {
+                BatchOutcome.SUCCESS -> {
+                    val data = Attendance.confirmed(detail) ?: return@evaluateJavascript
+                    finish(BatchOutcome.SUCCESS, "签到成功  " + data.course, data)
                 }
-            } else if (now - current.elapsedStart > 4000) status = "等待结果，可打开网页完成验证"
+                BatchOutcome.REJECTED -> finish(BatchOutcome.REJECTED, "签到失败，请核对签到码和时间")
+                BatchOutcome.INCOMPLETE -> finish(BatchOutcome.INCOMPLETE, "网页未填满四位码")
+                BatchOutcome.UNKNOWN -> finish(BatchOutcome.UNKNOWN, "未收到确认，请核对网页")
+                null -> if (!finished) status = when {
+                    detail.isNotBlank() -> "正在核对学校结果"
+                    elapsed > 4000 || failure.isNotEmpty() -> "等待确认，可打开网页完成验证"
+                    state?.optBoolean("filled") == true -> "已填写，等待学校确认"
+                    else -> "正在填写签到码"
+                }
+            }
         }
     }
 
     fun submit(code: String) {
+        check(attempt == null)
         ready = false
-        status = "正在确认签到码"
+        epoch++
+        checking = false
+        status = "正在填写签到码"
         attempt = SignAttempt(code, SignRecord.METHOD_MANUAL, System.currentTimeMillis(),
             SystemClock.elapsedRealtime(), note = "多账号 · $label")
         runCatching { view.evaluateJavascript(SignInjector.jsFillCode(code), null) }
-            .onFailure { finish(SignRecord.STATUS_INJECT_FAIL, "未能填写，请查看网页") }
+            .onFailure { finish(BatchOutcome.INCOMPLETE, "未能填写，请查看网页") }
     }
 
-    private fun finish(result: Int, text: String, data: Attendance? = null) {
+    private fun finish(result: BatchOutcome, text: String, data: Attendance? = null) {
         val item = attempt ?: return
-        if (finished) return
-        finished = true
+        if (finished && (outcome != BatchOutcome.UNKNOWN || result == BatchOutcome.UNKNOWN)) return
+        outcome = result
         status = text
         val version = host.packageManager.getPackageInfo(host.packageName, 0).versionName.orEmpty()
-        RecordRepository(host).save(item.record(result, System.currentTimeMillis(), version, data)) {
+        receipt.write(item.record(result.recordStatus, System.currentTimeMillis(), version, data)) {
             host.notice("签到记录写入失败")
         }
     }
 
     fun close() {
         closed = true
-        finish(SignRecord.STATUS_INVALID, "已中断，请核对网页")
+        finish(BatchOutcome.UNKNOWN, "已中断，请核对网页")
         login.navigating(null)
         (view.parent as? android.view.ViewGroup)?.removeView(view)
         view.destroy()

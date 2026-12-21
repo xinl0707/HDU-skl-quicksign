@@ -44,12 +44,14 @@ internal class MultiAccountActivity : ComponentActivity() {
     private var editor by mutableStateOf<Member?>(null)
     private var pages by mutableStateOf<List<AccountPage>>(emptyList())
     private var shown by mutableStateOf<AccountPage?>(null)
+    private var targetIds by mutableStateOf(emptySet<String>())
+    private val targets get() = pages.filter { it.id in targetIds }
     private var gate: BatchGate? = null
     private var code by mutableStateOf("")
     private var submitted by mutableStateOf(false)
     private var confirming by mutableStateOf(false)
     private var foreground = false
-    private val pending get() = submitted && pages.any { !it.finished }
+    private val pending get() = submitted && targets.any { !it.finished }
 
     private suspend fun refresh() {
         members = withContext(Dispatchers.IO) {
@@ -81,11 +83,35 @@ internal class MultiAccountActivity : ComponentActivity() {
             chosen.forEach {
                 opened.add(AccountPage(this, it.id, it.label, it.user, CredentialStore(this, it.id)))
             }
-            gate = BatchGate(opened.map { it.id })
             pages = opened
+            choose(selected)
         } catch (e: Exception) {
             opened.forEach { it.close() }
             notice("无法为账号建立独立会话，请更新系统 WebView 后重试")
+        }
+    }
+
+    private fun choose(ids: Set<String>) {
+        if (pending) return
+        submitted = false
+        confirming = false
+        code = ""
+        targetIds = ids
+        gate = if (ids.isEmpty()) null else BatchGate(ids.toList())
+    }
+
+    private fun retryFailed() {
+        if (!submitted || pending) return
+        val failed = retryTargets(pages.associate { it.id to it.outcome })
+        if (failed.isEmpty()) return
+        choose(failed)
+        targets.forEach { it.reload() }
+    }
+
+    private fun exitRound() {
+        if (pending) return
+        sheet("结束本轮？", "将关闭这些账号的独立网页。已保存的账号和签到记录会保留。", primary = "结束本轮") {
+            if (!pending) resetRound()
         }
     }
 
@@ -93,6 +119,7 @@ internal class MultiAccountActivity : ComponentActivity() {
         val old = pages
         shown = null
         pages = emptyList()
+        targetIds = emptySet()
         gate = null
         code = ""
         submitted = false
@@ -108,7 +135,8 @@ internal class MultiAccountActivity : ComponentActivity() {
             else -> code + key
         }
         if (code.length != 4) return
-        val ready = pages.filter { it.canSubmit() }.map { it.id }.toSet()
+        val participants = targets
+        val ready = participants.filter { it.canSubmit() }.map { it.id }.toSet()
         if (gate?.claim(code, ready) != true) {
             code = ""
             notice("登录状态已变化，请核对账号后重新输入")
@@ -116,7 +144,7 @@ internal class MultiAccountActivity : ComponentActivity() {
         }
         submitted = true
         confirming = true
-        pages.forEach { it.submit(code) }
+        participants.forEach { it.submit(code) }
     }
 
     override fun onResume() {
@@ -135,8 +163,8 @@ internal class MultiAccountActivity : ComponentActivity() {
         super.onDestroy()
     }
 
-    override fun onCreate(state: Bundle?) {
-        super.onCreate(state)
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
         window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
         setContent {
             QuickSignTheme {
@@ -149,7 +177,10 @@ internal class MultiAccountActivity : ComponentActivity() {
                 }
                 LaunchedEffect(pages) {
                     while (pages.isNotEmpty()) {
-                        if (foreground) pages.forEach { it.tick() }
+                        if (foreground) {
+                            pages.forEach { it.tick() }
+                            if (!submitted && targets.any { !it.ready }) code = ""
+                        }
                         delay(450)
                     }
                 }
@@ -159,7 +190,7 @@ internal class MultiAccountActivity : ComponentActivity() {
                         confirming && pending -> confirming = false
                         shown != null -> shown = null
                         pending -> notice("正在核对签到结果，请稍候")
-                        else -> resetRound()
+                        else -> exitRound()
                     }
                 }
                 Content()
@@ -189,9 +220,13 @@ internal class MultiAccountActivity : ComponentActivity() {
                     }
                 }
                 if (shown == null) {
-                    key(pages.isEmpty(), editor) {
+                    key(pages.isEmpty(), editor, submitted && !pending) {
+                        val scroll = rememberScrollState()
+                        LaunchedEffect(pending, confirming) {
+                            if (pending && !confirming) scroll.animateScrollTo(0)
+                        }
                         Column(Modifier.fillMaxSize().zIndex(1f).background(c.background)
-                            .verticalScroll(rememberScrollState()).padding(horizontal = 18.dp, vertical = 8.dp),
+                            .verticalScroll(scroll).padding(horizontal = 18.dp, vertical = 8.dp),
                             verticalArrangement = Arrangement.spacedBy(12.dp)) {
                             val item = editor
                             when {
@@ -202,14 +237,19 @@ internal class MultiAccountActivity : ComponentActivity() {
                         }
                     }
                 }
-                if (shown == null && confirming && pending) {
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = shown == null && confirming && pending,
+                    modifier = Modifier.fillMaxSize().zIndex(3f),
+                    enter = androidx.compose.animation.fadeIn() + androidx.compose.animation.scaleIn(initialScale = .95f),
+                    exit = androidx.compose.animation.fadeOut()
+                ) {
                     Box(Modifier.fillMaxSize().zIndex(3f).background(androidx.compose.ui.graphics.Color.Black.copy(alpha = .42f))
                         .clickable { confirming = false }, contentAlignment = Alignment.Center) {
                         Column(Modifier.background(c.surfaceContainer, RoundedCornerShape(26.dp)).padding(32.dp),
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             Text(code, color = c.primary, fontSize = 44.sp, fontWeight = FontWeight.Bold, letterSpacing = 5.sp)
-                            Text("正在确认 · ${pages.size} 个账号", color = c.onSurfaceContainer)
+                            Text("正在确认 · ${targets.count { it.finished }} / ${targets.size}", color = c.onSurfaceContainer)
                             Text("点按查看进度", color = c.onSurfaceVariantSummary, fontSize = 13.sp)
                         }
                     }
@@ -275,38 +315,100 @@ internal class MultiAccountActivity : ComponentActivity() {
 
     @Composable private fun Round() {
         val c = MiuixTheme.colorScheme
-        val ready = pages.all { it.ready }
-        val heading = when {
-            pending -> "正在确认  ${pages.count { it.finished }} / ${pages.size}"
-            submitted -> "本轮结束，请核对各账号结果"
-            ready -> "输入四位码，自动提交给 ${pages.size} 个账号"
-            else -> "登录与定位  ${pages.count { it.ready }} / ${pages.size}"
+        val chosen = targets
+        val readyCount = chosen.count { it.ready }
+        val ready = chosen.isNotEmpty() && readyCount == chosen.size
+        val done = submitted && !pending
+        val successes = pages.count { it.outcome == BatchOutcome.SUCCESS }
+        val failures = pages.count { it.outcome?.retryable == true }
+        val unknown = pages.count { it.outcome == BatchOutcome.UNKNOWN }
+        val summary = "成功 $successes    失败 $failures    待核对 $unknown"
+        val title = when {
+            pending -> "学校确认中  ${chosen.count { it.finished }} / ${chosen.size}"
+            done && successes == pages.size -> "全部签到成功"
+            done && unknown > 0 -> "还有 $unknown 个账号待核对"
+            done && failures > 0 -> "有 $failures 个账号未成功"
+            done -> "已选账号签到成功"
+            ready -> "为 ${chosen.size} 个账号输入签到码"
+            chosen.isEmpty() -> "请选择本次签到账号"
+            else -> "就绪 $readyCount / ${chosen.size}"
         }
-        Text(heading, color = c.primary, fontWeight = FontWeight.Bold, fontSize = 18.sp)
+        Column(Modifier.fillMaxWidth().background(c.primary.copy(alpha = .09f), RoundedCornerShape(22.dp))
+            .padding(18.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            androidx.compose.animation.AnimatedContent(title, label = "签到进度") {
+                Text(it, color = c.primary, fontSize = 21.sp, fontWeight = FontWeight.Bold)
+            }
+            Text(when {
+                submitted -> summary
+                ready -> "第 4 位自动提交。调整账号会清空已输入的数字。"
+                else -> "点网页完成验证，或取消勾选暂不参与的账号。"
+            }, color = c.onBackground, lineHeight = 21.sp)
+            if (submitted && pages.any { it.id !in targetIds && !it.finished })
+                Text("未提交的账号保留登录状态", color = c.onSurfaceVariantSummary)
+        }
+        if (done && unknown > 0) Text("待核对账号不会重试。请查看学校网页，本页会继续核对迟到的结果。",
+            color = c.onSurfaceVariantSummary, lineHeight = 21.sp)
+        if (done && failures > 0) GuideAction("仅重试失败账号（$failures）", true) {
+            retryFailed()
+        }
+        if (done && pages.any { !it.finished }) GuideAction("继续选择未提交的账号", false) {
+            choose(pages.filter { !it.finished }.map { it.id }.toSet())
+        }
         pages.forEach { p ->
-            Row(Modifier.fillMaxWidth().background(c.surfaceContainer, RoundedCornerShape(18.dp))
-                .clickable { shown = p }.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text(p.label, color = c.onSurfaceContainer, fontWeight = FontWeight.Bold)
-                    Text(p.status, color = c.onSurfaceVariantSummary, fontSize = 14.sp)
+            key(p) {
+                val checked = p.id in targetIds
+                val selectable = !submitted && !p.finished
+                Row(Modifier.fillMaxWidth().background(c.surfaceContainer, RoundedCornerShape(18.dp))
+                    .padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    val checkbox = if (selectable) Modifier.toggleable(checked, role = Role.Checkbox) {
+                        if (!submitted) choose(if (it) targetIds + p.id else targetIds - p.id)
+                    } else Modifier
+                    Column(Modifier.weight(1f).then(checkbox).padding(5.dp)) {
+                        val mark = when {
+                            selectable -> if (checked) "☑  " else "☐  "
+                            p.outcome == BatchOutcome.SUCCESS -> "✓  "
+                            else -> ""
+                        }
+                        Text(mark + p.label, color = c.onSurfaceContainer, fontWeight = FontWeight.Bold)
+                        val tint = when {
+                            p.outcome?.retryable == true -> c.error
+                            p.ready || p.outcome == BatchOutcome.SUCCESS -> c.primary
+                            else -> c.onSurfaceVariantSummary
+                        }
+                        Text(if (!checked && !p.finished) "未选中 · ${p.status}" else p.status,
+                            color = tint, fontSize = 14.sp, lineHeight = 20.sp)
+                    }
+                    if (selectable && !p.ready) Text("刷新", Modifier.clickable {
+                        if (!submitted) { code = ""; p.reload() }
+                    }.padding(9.dp), color = c.primary)
+                    Text(if (p.outcome == BatchOutcome.UNKNOWN) "核对网页" else "网页 ›",
+                        Modifier.clickable {
+                            if (!submitted) code = ""
+                            shown = p
+                        }.padding(9.dp), color = c.primary)
                 }
-                Text("网页 ›", color = c.primary)
             }
         }
-        if (ready || submitted) {
-            Text(code, Modifier.fillMaxWidth().height(52.dp), textAlign = TextAlign.Center,
-                fontSize = 34.sp, letterSpacing = 8.sp, color = c.onBackground)
+        if (ready || pending) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                repeat(4) { i ->
+                    Text(code.getOrNull(i)?.toString().orEmpty(), Modifier.weight(1f)
+                        .background(if (i == code.length) c.primary.copy(alpha = .15f) else c.surfaceContainer,
+                            RoundedCornerShape(14.dp)).padding(vertical = 8.dp), textAlign = TextAlign.Center,
+                        fontSize = 26.sp, lineHeight = 32.sp, fontWeight = FontWeight.Bold, color = c.primary)
+                }
+            }
             listOf("1 2 3", "4 5 6", "7 8 9", "清除 0 退格").forEach { row ->
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     row.split(' ').forEach { k ->
                         Text(k, Modifier.weight(1f).clip(RoundedCornerShape(17.dp)).background(c.surfaceContainer)
                             .clickable(enabled = !submitted, role = Role.Button) { keyPress(k) }
-                            .padding(vertical = 14.dp), textAlign = TextAlign.Center, fontSize = 20.sp,
+                            .padding(vertical = 13.dp), textAlign = TextAlign.Center, fontSize = 20.sp,
                             color = if (submitted) c.onSurfaceVariantSummary else c.onSurfaceContainer)
                     }
                 }
             }
         }
-        if (!pending) GuideAction("返回选择账号", false) { resetRound() }
+        if (!pending) GuideAction("结束本轮并返回账号列表", false) { exitRound() }
     }
 }

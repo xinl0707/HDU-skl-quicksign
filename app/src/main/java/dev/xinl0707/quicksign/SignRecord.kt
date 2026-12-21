@@ -47,7 +47,7 @@ data class SignRecord(
 }
 
 
-/** 列表只读取展示字段，不加载语音转写、截图路径或备注。 */
+/** 列表只读取展示字段，不加载语音转写、截图路径或语音备注。 */
 internal data class RecordSummary(
     val id: Long,
     val status: Int,
@@ -57,5 +57,6 @@ internal data class RecordSummary(
     val code: String,
     val method: String,
     val tsResult: Long,
-    val statsText: String
+    val statsText: String,
+    val account: String = ""
 )

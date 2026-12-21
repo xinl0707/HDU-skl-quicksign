@@ -10,6 +10,21 @@ retention = re.search(r'"(SELECT id FROM records ORDER BY [^"]+)"', source)[1]
 
 
 class Records(unittest.TestCase):
+    def test_late_confirmation_updates_one_unknown(self):
+        db = sqlite3.connect(':memory:')
+        db.execute(schema)
+        db.executemany('INSERT INTO records(status,ts_submit,ts_result) VALUES(?,1,2)', [(1,), (1,), (0,)])
+        clause = re.search(r'update\("records", values, "([^"]+)"', source)[1]
+        def resolve(row, status):
+            db.execute('UPDATE records SET status=? WHERE ' + clause, [status, row, 1])
+        resolve(1, 0)
+        resolve(1, 3)
+        resolve(3, 3)
+        db.execute('DELETE FROM records WHERE id=2')
+        resolve(2, 0)
+        self.assertEqual(db.execute('SELECT id,status FROM records ORDER BY id').fetchall(), [(1,0),(3,0)])
+        db.close()
+
     def test_keep_newest_and_tie_break_by_id(self):
         db = sqlite3.connect(':memory:')
         db.execute(schema)

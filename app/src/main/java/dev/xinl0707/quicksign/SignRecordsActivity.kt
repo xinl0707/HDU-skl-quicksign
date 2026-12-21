@@ -113,7 +113,7 @@ private fun RecordCard(record: RecordSummary, open: () -> Unit, delete: () -> Un
         SignRecord.STATUS_INVALID -> "未收到确认"
         else -> "输入失败"
     }
-    val method = if (record.method == SignRecord.METHOD_VOICE) "语音签到" else "键盘签到"
+    val method = if (record.account.isNotEmpty()) record.account else if (record.method == SignRecord.METHOD_VOICE) "语音签到" else "键盘签到"
     val courseTime = if (record.courseStart > 0 && record.courseEnd > 0)
         "${startTime.format(Instant.ofEpochMilli(record.courseStart))} - ${endTime.format(Instant.ofEpochMilli(record.courseEnd))}"
     else "未知"
@@ -121,7 +121,7 @@ private fun RecordCard(record: RecordSummary, open: () -> Unit, delete: () -> Un
         onClick = open, showIndication = true) {
         Text(record.title, fontSize = 19.sp, fontWeight = FontWeight.Bold)
         Text("$status · $method", Modifier.padding(vertical = 6.dp),
-            color = if (success) colors.primary else colors.error)
+            color = when { success -> colors.primary; record.status == SignRecord.STATUS_INVALID -> colors.onSurfaceVariantSummary; else -> colors.error })
         Text("课程时间：$courseTime", color = colors.onSurfaceVariantSummary)
         Text("签到时间：${resultTime.format(Instant.ofEpochMilli(record.tsResult))}",
             color = colors.onSurfaceVariantSummary)

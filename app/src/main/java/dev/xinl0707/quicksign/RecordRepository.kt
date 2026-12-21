@@ -25,6 +25,23 @@ internal class RecordRepository(context: Context) {
         }
     }
 
+    /** Both writes run on the same queue even if the WebView confirms before insert completes. */
+    inner class Receipt {
+        private var row: Long? = null
+        fun write(result: SignRecord, failed: () -> Unit) {
+            worker.execute {
+                try {
+                    SignRecordStore(app).use { store ->
+                        val id = row
+                        if (id == null) row = store.insert(result) else store.resolveUnknown(id, result)
+                    }
+                } catch (e: android.database.SQLException) {
+                    android.os.Handler(app.mainLooper).post { failed() }
+                }
+            }
+        }
+    }
+
     suspend fun load(id: Long) = withContext(dispatcher) {
         SignRecordStore(app).use { it.get(id) }
     }

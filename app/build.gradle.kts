@@ -12,8 +12,8 @@ android {
         applicationId = "dev.xinl0707.quicksign.multi"
         minSdk = 26
         targetSdk = 37
-        versionCode = 123
-        versionName = "3.2.20-multi"
+        versionCode = 124
+        versionName = "3.2.21-multi"
     }
 
     buildTypes {

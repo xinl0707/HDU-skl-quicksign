@@ -87,10 +87,25 @@ class SignRecordStore(context: Context) : SQLiteOpenHelper(context, "sign_record
         return id
     }
 
+    // A late result may resolve only the original unconfirmed row. Never recreate deleted records.
+    internal fun resolveUnknown(id: Long, rec: SignRecord) {
+        val values = ContentValues().apply {
+            put("status", rec.status)
+            put("ts_result", rec.tsResult)
+            put("course_name", rec.courseName)
+            put("hours_text", rec.hoursText)
+            put("ratio_text", rec.ratioText)
+            put("stats_text", rec.statsText)
+        }
+        writableDatabase.update("records", values, "id=? AND status=?",
+            arrayOf(id.toString(), SignRecord.STATUS_INVALID.toString()))
+    }
+
     internal fun summaries(): List<RecordSummary> {
         val columns = arrayOf(
             "id", "status", "course_name", "course_start", "course_end",
-            "code", "method", "ts_result", "stats_text"
+            "code", "method", "ts_result", "stats_text",
+            "CASE WHEN note LIKE '多账号 · %' THEN note ELSE '' END AS account"
         )
         return readableDatabase.query(
             "records", columns, null, null, null, null,
@@ -102,7 +117,7 @@ class SignRecordStore(context: Context) : SQLiteOpenHelper(context, "sign_record
                         id = c.getLong(0), status = c.getInt(1), courseName = c.getString(2),
                         courseStart = c.getLong(3), courseEnd = c.getLong(4),
                         code = c.getString(5), method = c.getString(6),
-                        tsResult = c.getLong(7), statsText = c.getString(8)
+                        tsResult = c.getLong(7), statsText = c.getString(8), account = c.getString(9)
                     ))
                 }
             }
