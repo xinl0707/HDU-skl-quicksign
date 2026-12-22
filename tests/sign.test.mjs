@@ -43,20 +43,54 @@ test('each browser reports its own incomplete input without consuming it', () =>
   assert.equal(state(a).fillError, 'not-empty')
 })
 
-test('only a fresh explicit rejection after key four is actionable', () => {
-  const alert = {innerText: '签到码错误', getClientRects: () => [1]}
-  const document = {getElementById: () => null, querySelector: s => s.startsWith('.van-toast') ? alert : null}
-  const window = {location: {hash: '#/sign/in'}, __quickSignRun: {}}
-  const state = () => JSON.parse(runInNewContext(detect, {window, document}))
+function toastPage(initial) {
+  const timers = [], entered = []
+  const location = {origin:'https://skl.hdu.edu.cn', hash:'#/sign/in'}
+  const window = {location}
+  const keys = [...'0123'].map(textContent => ({textContent, click() { entered.push(textContent) }}))
+  const alert = {textContent:initial, getClientRects: () => [1], querySelector: () => null}
+  let alerts = [alert], observe
+  const document = {
+    body:{innerText:''}, getElementById: () => null,
+    querySelector: s => s === '.van-number-keyboard' ? {getBoundingClientRect: () => ({width:200,height:100})} : null,
+    querySelectorAll: s => s.startsWith('.van-toast') ? alerts :
+      s.startsWith('.van-key__wrapper') ? keys :
+      s === '.van-password-input__item' ? entered.map(textContent => ({textContent})) : []
+  }
+  class MutationObserver {
+    constructor(callback) { observe = callback }
+    observe() {}
+    disconnect() { observe = null }
+  }
+  const ctx = {window, location, document, MutationObserver, setTimeout: (f, ms) => { if(ms < 10000) timers.push(f) }}
+  runInNewContext(fill.replace('$code', '0123'), ctx)
+  const state = () => JSON.parse(runInNewContext(detect, ctx))
   assert.equal(state().rejected, '')
-  window.__quickSignRun.lastKey = true
-  window.__quickSignRun.previousAlert = alert
-  assert.equal(state().rejected, '')
-  window.__quickSignRun.previousAlert = null
-  assert.equal(state().rejected, '签到码错误')
-  alert.innerText = '签到完成'
-  assert.equal(state().rejected, '')
-  assert.equal(state().signed, false)
+  while (timers.length) timers.shift()()
+  assert.equal(entered.join(''), '0123')
+  return {state, toast(text) { alert.textContent = text; alerts = text ? [alert] : []; observe?.() }}
+}
+
+test('reused Vant toast, disappearing between polls, stays scoped to one browser', () => {
+  const a = toastPage('签到码错误'), b = toastPage('')
+  assert.equal(a.state().rejected, '')
+  a.toast('正在验证中...')
+  a.toast('签到码不存在，不要玩我！')
+  a.toast('')
+  assert.equal(a.state().rejected, '签到码不存在，不要玩我！')
+  assert.equal(b.state().rejected, '')
+})
+
+test('old, network and verification notices cannot reject a code', () => {
+  const p = toastPage('签到码无效')
+  for (const text of ['签到码无效', '网络连接超时', '人机验证失败', '未签到成功的同学，请找老师补签', '签到完成']) {
+    p.toast(text)
+    assert.equal(p.state().rejected, '')
+    assert.equal(p.state().signed, false)
+  }
+  p.toast('')
+  p.toast('签到码错误')
+  assert.equal(p.state().rejected, '签到码错误')
 })
 
 test('two independent keypads with the same code can finish differently', () => {

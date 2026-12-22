@@ -96,16 +96,16 @@ async function probe(token, replies, user = null) {
 }
 
 test('reuse session and keep token intact, only one in-flight request', async () => {
-    const { result, calls } = await probe('00123', [[200, {}]]);
-    assert.equal(result, 'ok');
+    const { result, calls } = await probe('00123', [[200, {id: 10}]]);
+    assert.equal(result, 'ok:token');
     assert.equal(calls.length, 1);
     assert.equal(calls[0].credentials, 'same-origin');
     assert.equal(calls[0].headers['X-Auth-Token'], '00123');
 });
 
 test('stale token falls back to cookie only', async () => {
-    const { result, calls } = await probe('old', [[401, {}], [200, {}]]);
-    assert.equal(result, 'ok');
+    const { result, calls } = await probe('old', [[401, {}], [200, {id: 10}]]);
+    assert.equal(result, 'ok:cookie');
     assert.equal(calls.length, 2);
     assert.equal(calls[1].headers['X-Auth-Token'], undefined);
 });
@@ -138,9 +138,9 @@ test('a changed session discards the old unauthorized response', async () => {
     await new Promise(resolve => setImmediate(resolve));
     token = 'new';
     assert.equal(runInNewContext(session, ctx), 'pending');
-    finish({ status: 200, json: async () => ({ success: true }) });
+    finish({ status: 200, json: async () => ({ data: {id: 10} }) });
     await new Promise(resolve => setImmediate(resolve));
-    assert.equal(runInNewContext(session, ctx), 'ok');
+    assert.equal(runInNewContext(session, ctx), 'ok:token');
 });
 
 test('a challenge appearing between preparation and click prevents submission', () => {
@@ -177,6 +177,11 @@ test('independent profiles reject a conflicting school number', async () => {
         probe('one', [[200, student]], '1001'),
         probe('two', [[200, student]], '1002')
     ]);
-    assert.equal(a.result, 'ok');
+    assert.equal(a.result, 'ok:token');
     assert.equal(b.result, 'mismatch');
 });
+
+test('HTTP 200 without user data does not prove login', async () => {
+    for (const body of [{}, {data:null}, {success:true}, {data:[]}, {msg:'认证中'}])
+        assert.equal((await probe('', [[200, body]])).result, 'invalid')
+})

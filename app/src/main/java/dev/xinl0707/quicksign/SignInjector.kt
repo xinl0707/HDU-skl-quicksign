@@ -33,13 +33,10 @@ object SignInjector {
           var run = window.__quickSignRun;
           var rejected = '';
           if (hash.split('?')[0] === '#/sign/in' && run && run.lastKey) {
-            var alert = document.querySelector('.van-toast, [role="alert"]');
-            if (alert && alert !== run.previousAlert && alert.getClientRects().length) {
-              var message = (alert.innerText || '').trim();
-              if (['签到码错误','签到码无效','签到失败'].includes(message)) rejected = message;
-            }
+            if (run.capture) run.capture();
+            rejected = run.rejected || '';
           }
-          return JSON.stringify({rejected: rejected, sign: sign, sign2: sign2, loc: loc, signed: signed, detail: detail,
+          return JSON.stringify({onForm: hash.split("?")[0] === "#/sign/in", rejected: rejected, sign: sign, sign2: sign2, loc: loc, signed: signed, detail: detail,
             fillError: window.__fillDone === 'fail' ? String(window.__fillFail || '') : '',
             filled: window.__fillDone === true});
         })()
@@ -57,6 +54,8 @@ object SignInjector {
         return """
             (function(code){
               if (location.origin !== 'https://skl.hdu.edu.cn' || location.hash.split('?')[0] !== '#/sign/in') return;
+              var previous = window.__quickSignRun;
+              if (previous && previous.stop) previous.stop();
               var run = window.__quickSignRun = {};
               function current() {
                 return window.__quickSignRun === run && location.hash.split('?')[0] === '#/sign/in';
@@ -169,8 +168,44 @@ object SignInjector {
                   return;
                 }
                 if (i === code.length - 1) {
-                  run.previousAlert = document.querySelector('.van-toast, [role="alert"]');
+                  // Vant changes the loading toast in place and may remove it between polls.
+                  var before = new Map();
+                  function messages(visit) {
+                    var nodes = document.querySelectorAll('.van-toast, [role="alert"], [role="status"]');
+                    for (var j = 0; j < nodes.length; j++) {
+                      var node = nodes[j];
+                      if (!node.getClientRects().length) continue;
+                      var body = node.querySelector('.van-toast__text') || node;
+                      visit(node, (body.textContent || '').replace(/\s+/g, '').slice(0, 100));
+                    }
+                  }
+                  messages(function(node, text) { before.set(node, text); });
                   run.lastKey = true;
+                  var observer;
+                  run.stop = function() {
+                    if (observer) observer.disconnect();
+                    run.capture = null;
+                    before.clear();
+                  };
+                  run.capture = function() {
+                    if (!current()) return run.stop();
+                    var next = new Map();
+                    messages(function(node, text) {
+                      next.set(node, text);
+                      if (before.get(node) === text || run.rejected) return;
+                      if (/^(签到码(?:不存在|错误|无效)|签到失败)(?:[，,。!！、：:~～]*不要玩我)?[，,。!！~～.]*$/.test(text)) {
+                        run.rejected = text;
+                      }
+                    });
+                    before = next;
+                    if (run.rejected) run.stop();
+                  };
+                  if (typeof MutationObserver !== 'undefined' && document.body) {
+                    observer = new MutationObserver(run.capture);
+                    observer.observe(document.body, {subtree:true, childList:true, characterData:true,
+                      attributes:true, attributeFilter:['class','style']});
+                    setTimeout(run.stop, 24000);
+                  }
                 }
                 pressKey(key);
                 i++;

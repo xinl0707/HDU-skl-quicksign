@@ -101,7 +101,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var signPanel: LinearLayout
     private var signPanelWrap: ScrollView? = null   // 面板外层容器（隐藏它网页才真正全屏）
     private lateinit var panelCodeDisplay: LinearLayout   // 四位码槽容器（4 个独立槽）
-    private lateinit var codeDigitViews: MutableList<TextView>  // 槽内数字（输入时弹入）
+    private lateinit var signPad: SignPad  // 槽内数字（输入时弹入）
     private lateinit var toggleWebBtn: Button
     private var signPanelShown = false
 
@@ -151,7 +151,7 @@ class MainActivity : ComponentActivity() {
     private val guideLocation = androidx.compose.runtime.mutableStateOf(false)
     private val guideMic = androidx.compose.runtime.mutableStateOf(false)
 
-    // 签到码无效弹窗：3 秒未跳 detail 弹出（非 toast），后台继续检测 3 秒缓冲，缓冲内成功则切签到成功
+    // 学校明确拒绝与超时未确认使用不同的结果文案。
     private var invalidOverlay: android.app.Dialog? = null
     private var invalidShown = false
     // 内嵌启动层：品牌色开屏，期间后台并行加载网页/探测登录（不纯等待）
@@ -352,8 +352,8 @@ class MainActivity : ComponentActivity() {
                 showSignResultOverlay()
             } else {
                 previewActive = false
-                sheet(if (type == "invalid") "演示 · 签到未成功" else "演示 · 未收到确认",
-                    if (type == "invalid") "学校提示签到码无效，请核对后重新输入。" else "网络响应较慢，请先查看学校考勤记录。",
+                sheet(if (type == "invalid") "演示 · 签到失败" else "演示 · 未收到确认",
+                    if (type == "invalid") "签到码不存在，请核对后重新输入。" else "网络响应较慢，请先查看学校考勤记录。",
                     primary = "结束演示", cancel = null, attention = true)
             }
         }, 2100)
@@ -419,28 +419,6 @@ class MainActivity : ComponentActivity() {
             setColor(color)
         }
 
-    private fun button(label: String, bg: Int, fg: Int, big: Boolean = false, radius: Int = 14): Button {
-        val b = Button(this)
-        b.text = label
-        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, if (big) 16f else 13f)
-        b.background = roundedBg(bg, radius)
-        b.setTextColor(if (bg == ACCENT) palette.onAccent else fg)
-        b.isAllCaps = false
-        b.gravity = Gravity.CENTER
-        b.minHeight = dp(if (big) 48f else 42f)
-        b.setPadding(dp(10), 0, dp(10), 0)
-        // 统一按压反馈：按下轻微缩小、松开回弹（不消费事件，不影响点击）
-        b.setOnTouchListener { v, ev ->
-            when (ev.actionMasked) {
-                android.view.MotionEvent.ACTION_DOWN ->
-                    v.animate().scaleX(0.96f).scaleY(0.96f).setDuration(80).start()
-                android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL ->
-                    v.animate().scaleX(1f).scaleY(1f).setDuration(140).start()
-            }
-            false
-        }
-        return b
-    }
 
     private fun buildUi() {
         // 最外层用 FrameLayout：主内容 + 大数字浮层（浮层在后，天然覆盖全屏）
@@ -586,30 +564,11 @@ class MainActivity : ComponentActivity() {
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ))
 
-        // Empty slots intentionally have no placeholder glyph.
-        panelCodeDisplay = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            visibility = View.GONE   // 签到界面加载完成（signReady）前隐藏，配合键盘区域的加载动画
-        }
-        codeDigitViews = mutableListOf()
-        for (i in 0 until 4) {
-            val slot = FrameLayout(this).apply { background = roundedBg(LIGHT, 16) }
-            val digit = TextView(this).apply {
-                textSize = 42f
-                setTextColor(ACCENT)
-                gravity = Gravity.CENTER
-                includeFontPadding = false   // 去掉字体上下内边距，数字与槽更贴近、视觉更居中
-                setTypeface(android.graphics.Typeface.DEFAULT_BOLD)
-                visibility = View.INVISIBLE
-            }
-            slot.addView(digit, FrameLayout.LayoutParams(dp(52), dp(56), Gravity.CENTER))
-            codeDigitViews.add(digit)
-            panelCodeDisplay.addView(slot, LinearLayout.LayoutParams(dp(58), dp(58)).apply {
-                marginStart = dp(4)
-                marginEnd = dp(4)
-            })
-        }
+        signPad = SignPad(this) { vibrate(); onPanelKey(it) }
+        panelCodeDisplay = signPad.display
+        panelKeyGrid = signPad.grid
+        panelCodeDisplay.visibility = View.GONE
+        panelKeyGrid?.visibility = View.GONE
         signPanel.addView(panelCodeDisplay, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ))
@@ -629,40 +588,6 @@ class MainActivity : ComponentActivity() {
         keyWrap.addView(locLoadingBar, FrameLayout.LayoutParams(
             dp(100), dp(100), Gravity.CENTER
         ))
-        panelKeyGrid = GridLayout(this).apply {
-            columnCount = 3
-            rowCount = 4
-            setPadding(dp(16), dp(6), dp(16), dp(6))
-            // 签到界面加载完成（signReady）前不显示键盘：避免未就绪时误输码/误触发
-            visibility = View.GONE
-        }
-        // 数字键盘：清除 + 0 + 退格（0 居中，退格/清除对调：清除在左、退格在右），输满 4 位再注入
-        val panelDigits = listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "clear", "0", "del")
-        for (d in panelDigits) {
-            val isDigit = d.length == 1 && d[0].isDigit()
-            val b = button(
-                when (d) {
-                    "del" -> "退格"
-                    "clear" -> "清除"
-                    else -> d
-                },
-                if (d == "del" || d == "clear") LIGHT else KEY_BG,
-                if (isDigit) KEY_TEXT else TEXT, big = true, radius = 22
-            )
-            // 数字键大号加粗，退格/清除克制：签到台的主操作是数字
-            b.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, if (isDigit) 28f else 16f)
-            b.setTypeface(if (isDigit) android.graphics.Typeface.DEFAULT_BOLD else android.graphics.Typeface.DEFAULT)
-            b.setOnClickListener {
-                vibrate()   // 输入数字时紧实短震
-                onPanelKey(d)
-            }
-            val lp = GridLayout.LayoutParams()
-            lp.width = 0
-            lp.height = dp(if (resources.configuration.screenHeightDp < 720) 50 else 60)
-            lp.columnSpec = GridLayout.spec(GridLayout.UNDEFINED, 1, 1f)
-            lp.setMargins(dp(5), dp(4), dp(5), dp(4))
-            panelKeyGrid!!.addView(b, lp)
-        }
         keyWrap.addView(panelKeyGrid, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT
         ))
@@ -1475,35 +1400,7 @@ class MainActivity : ComponentActivity() {
     }
 
     /** Empty slots retain their rounded background. */
-    private fun updatePanelDisplay() {
-        for (i in 0 until 4) {
-            val ch = if (i < manualCode.length) manualCode[i].toString() else ""
-            val d = codeDigitViews[i]
-            if (ch.isEmpty()) {
-                if (d.visibility != View.VISIBLE || d.tag == "leaving") continue
-                d.tag = "leaving"
-                d.animate().cancel()
-                d.animate().alpha(0f).translationY(-dp(6).toFloat()).scaleX(.84f).scaleY(.84f)
-                    .setDuration(110).withEndAction {
-                        if (d.tag == "leaving") {
-                            d.visibility = View.INVISIBLE
-                            d.tag = null
-                        }
-                    }.start()
-            } else if (d.tag == "leaving" || d.visibility != View.VISIBLE || d.text.toString() != ch) {
-                d.tag = null
-                d.animate().cancel()
-                d.text = ch
-                d.visibility = View.VISIBLE
-                d.alpha = 0f
-                d.translationY = dp(9).toFloat()
-                d.scaleX = .78f
-                d.scaleY = .78f
-                d.animate().alpha(1f).translationY(0f).scaleX(1f).scaleY(1f)
-                    .setDuration(155).setInterpolator(easeOut).start()
-            }
-        }
-    }
+    private fun updatePanelDisplay() = signPad.render(manualCode)
 
     /**
      * 面板键盘输入：攒满 4 位后再注入（避免逐位注入被轮询误重置）。
@@ -1914,6 +1811,12 @@ class MainActivity : ComponentActivity() {
         val signed = st.optBoolean("signed")
         submission?.let { current ->
             val now = android.os.SystemClock.elapsedRealtime()
+            val rejection = st.optString("rejected")
+            if (!signed && Attendance.rejected(rejection)) {
+                finishSubmission(SignRecord.STATUS_REJECTED)
+                showInvalidOverlay("签到失败", Attendance.rejectionMessage(rejection))
+                return
+            }
             when (current.step(now, signed, slowNotice)) {
                 SignAttempt.Step.CHECK_DETAIL -> {
                     val detail = st.optString("detail")
@@ -1921,7 +1824,7 @@ class MainActivity : ComponentActivity() {
                     when {
                         Attendance.rejected(detail) -> {
                             finishSubmission(SignRecord.STATUS_REJECTED)
-                            showInvalidOverlay("签到未成功", "学校页面提示签到失败，请核对签到码和签到时间。")
+                            showInvalidOverlay("签到失败", Attendance.rejectionMessage(detail))
                         }
                         data != null -> confirmSign(data)
                         now - current.elapsedStart >= 12000 -> timeoutSign()
@@ -1947,13 +1850,12 @@ class MainActivity : ComponentActivity() {
                 signPageFirstSeenAt = 0L
                 prevSigned = true
             }
-            sign || sign2 -> {
-                if (!signReady && retryLogin.visibility != View.VISIBLE) {
+            (sign || sign2) && login.verified && st.optBoolean("onForm") -> {
+                if (!waitingForLocation && !signReady && retryLogin.visibility != View.VISIBLE) {
                     DebugLog.info("登录", "签到表单已就绪")
                     statusWrap?.visibility = if (credStore.hideStatusBar()) View.GONE else View.VISIBLE
                 }
-                signReady = true
-                // 登录流程刚完成（页面从登录页回跳到签到页）：立即切回键盘面板，不等 probe（更快）
+                signReady = !waitingForLocation
                 if (loginFlowPending && !prevSigned && !signResultShown) {
                     loginFlowPending = false
                     showSignPanel()
@@ -2023,7 +1925,7 @@ class MainActivity : ComponentActivity() {
 
     private fun submitCode(code: String, source: String = SignRecord.METHOD_MANUAL, asrText: String = "", asrNote: String = "") {
         if (previewActive || submission != null || invalidShown || signResultShown || isPaused || !code.matches(Regex("[0-9]{4}"))) return
-        if (!signReady || !LoginSession.isSite(webView.url)) {
+        if (!signReady || !login.verified || !LoginSession.isSite(webView.url)) {
             manualCode = ""
             updatePanelDisplay()
             toast("签到页尚未就绪，请稍候再输入")
@@ -2070,7 +1972,7 @@ class MainActivity : ComponentActivity() {
                     // 页面可能已跳 #/sign/in/detail（盲输触发提交后键盘消失，count 检查失真）
                     // → 实际已签到成功，不判失败：静默收尾，成功覆盖页由 URL 检测的 onSignSucceeded 负责
                     val u = webView.url ?: ""
-                    if (u.contains("#/sign/in/detail") || signResultShown) {
+                    if (res.startsWith("fail:count:") || u.contains("#/sign/in/detail") || signResultShown) {
                         filling = false
                         showResultWaiting("正在核对签到结果")
                     } else {

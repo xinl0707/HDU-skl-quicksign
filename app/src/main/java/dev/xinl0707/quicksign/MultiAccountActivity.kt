@@ -11,10 +11,10 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.Alignment
 import androidx.compose.foundation.selection.toggleable
-import androidx.compose.ui.draw.clip
+import android.widget.LinearLayout
+import android.widget.FrameLayout
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import top.yukonga.miuix.kmp.basic.Text
@@ -35,13 +35,9 @@ internal class MultiAccountActivity : ComponentActivity() {
         if (it[android.Manifest.permission.ACCESS_FINE_LOCATION] == true) prepare()
         else notice("请在系统设置中允许精确定位，再开始登录")
     }
-    private data class Member(val id: String, val user: String) {
-        val label get() = (if (id.isEmpty()) "主账号" else "账号") + " · " +
-            if (user.isEmpty()) "未设置" else "••••" + user.takeLast(4)
-    }
-    private var members by mutableStateOf<List<Member>>(emptyList())
+    private var members by mutableStateOf<List<AccountMember>>(emptyList())
     private var selected by mutableStateOf(setOf(""))
-    private var editor by mutableStateOf<Member?>(null)
+    private var editor by mutableStateOf<AccountMember?>(null)
     private var pages by mutableStateOf<List<AccountPage>>(emptyList())
     private var shown by mutableStateOf<AccountPage?>(null)
     private var targetIds by mutableStateOf(emptySet<String>())
@@ -55,9 +51,10 @@ internal class MultiAccountActivity : ComponentActivity() {
 
     private suspend fun refresh() {
         members = withContext(Dispatchers.IO) {
-            (listOf("") + registry.getStringSet("ids", emptySet()).orEmpty().sorted()).map {
-                Member(it, CredentialStore(this@MultiAccountActivity, it).username().orEmpty())
-            }
+            val ids = listOf("") + registry.getStringSet("ids", emptySet()).orEmpty().sorted()
+            distinguishAccounts(ids.map {
+                AccountMember(it, CredentialStore(this@MultiAccountActivity, it).username().orEmpty())
+            })
         }
     }
 
@@ -130,8 +127,8 @@ internal class MultiAccountActivity : ComponentActivity() {
     private fun keyPress(key: String) {
         if (!foreground || submitted || shown != null) return
         code = when (key) {
-            "清除" -> ""
-            "退格" -> code.dropLast(1)
+            "clear" -> ""
+            "del" -> code.dropLast(1)
             else -> code + key
         }
         if (code.length != 4) return
@@ -208,16 +205,33 @@ internal class MultiAccountActivity : ComponentActivity() {
                     onBackPressedDispatcher.onBackPressed()
                 }.padding(8.dp), color = c.primary)
             }
+            shown?.let { page ->
+                Text(page.status, Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 6.dp),
+                    color = c.onSurfaceVariantSummary, fontSize = 14.sp)
+            }
             Box(Modifier.fillMaxSize()) {
-                pages.forEach { page ->
-                    key(page) {
-                        AndroidView(factory = { page.view }, modifier = Modifier.fillMaxSize()
-                            .zIndex(if (shown === page) 2f else 0f), update = {
-                                it.importantForAccessibility = if (shown === page)
-                                    android.view.View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
-                                else android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
-                            })
-                    }
+                // Keep each profile attached at full size. Only one native child can draw or take focus.
+                if (pages.isNotEmpty()) key(pages) {
+                    AndroidView(modifier = Modifier.fillMaxSize(), factory = { context ->
+                        FrameLayout(context).apply {
+                            pages.forEach { page ->
+                                page.view.visibility = android.view.View.INVISIBLE
+                                addView(page.view, FrameLayout.LayoutParams(-1, -1))
+                            }
+                        }
+                    }, update = { host ->
+                        pages.forEach { page ->
+                            val visible = page === shown
+                            val web = page.view
+                            if (!visible && web.hasFocus()) {
+                                getSystemService(android.view.inputmethod.InputMethodManager::class.java)
+                                    ?.hideSoftInputFromWindow(web.windowToken, 0)
+                                web.clearFocus()
+                            }
+                            web.visibility = if (visible) android.view.View.VISIBLE else android.view.View.INVISIBLE
+                            if (visible) host.bringChildToFront(web)
+                        }
+                    })
                 }
                 if (shown == null) {
                     key(pages.isEmpty(), editor, submitted && !pending) {
@@ -249,6 +263,7 @@ internal class MultiAccountActivity : ComponentActivity() {
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             Text(code, color = c.primary, fontSize = 44.sp, fontWeight = FontWeight.Bold, letterSpacing = 5.sp)
+                            Text(targets.joinToString("、") { it.label }, color = c.onSurfaceContainer, fontSize = 14.sp)
                             Text("正在确认 · ${targets.count { it.finished }} / ${targets.size}", color = c.onSurfaceContainer)
                             Text("点按查看进度", color = c.onSurfaceVariantSummary, fontSize = 13.sp)
                         }
@@ -258,24 +273,39 @@ internal class MultiAccountActivity : ComponentActivity() {
         }
     }
 
-    @Composable private fun Edit(item: Member) {
+    @Composable private fun Edit(item: AccountMember) {
+        var saved by remember(item.id) { mutableStateOf<Boolean?>(null) }
+        LaunchedEffect(item.id) {
+            saved = withContext(Dispatchers.IO) {
+                val store = CredentialStore(this@MultiAccountActivity, item.id)
+                store.username() == item.user && !store.password().isNullOrEmpty()
+            }
+        }
+        if (saved == null) return
         AccountSetup(save = { name, password ->
             if (members.any { it.id != item.id && it.user.equals(name, ignoreCase = true) }) false
             else withContext(Dispatchers.IO) {
                 runCatching {
                     CredentialStore(this@MultiAccountActivity, item.id).apply {
-                        save(name, password)
+                        if (password.isEmpty()) {
+                            check(name == item.user && username() == name && hasCredentials())
+                        } else save(name, password)
                         setAutoLogin(true)
-                        setSessionReset(item.id.isEmpty())
+                        if (item.id.isEmpty() && password.isNotEmpty()) setSessionReset(true)
                     }
                     updateIds(members.map { it.id }.toSet() + item.id)
                 }.isSuccess
             }.also { if (it) refresh() }
-        }, back = { editor = null }, done = { editor = null }, multi = true, initialUser = item.user)
+        }, back = { editor = null }, done = { editor = null }, multi = true, initialUser = item.user, hasSavedPassword = saved == true)
     }
 
     @Composable private fun Selection() {
         val c = MiuixTheme.colorScheme
+        // The main account is always present once the registry has loaded.
+        if (members.isEmpty()) {
+            Text("正在读取账号…", color = c.onBackground)
+            return
+        }
         Text("仅限本人到课使用。请在网页核对学号。默认勾选主账号，可按本次需要调整。各账号登录状态相互独立。",
             color = c.onSurfaceVariantSummary, lineHeight = 22.sp)
         members.forEach { m ->
@@ -291,18 +321,18 @@ internal class MultiAccountActivity : ComponentActivity() {
                 if (m.id.isNotEmpty()) Text("移除", Modifier.clickable {
                     sheet("移除 ${m.label}？", "将删除本机保存的该账号和密码。", primary = "移除", destructive = true) {
                         CredentialStore(this@MultiAccountActivity, m.id).clear()
-                        members = members - m
+                        members = distinguishAccounts(members - m)
                         selected = selected - m.id
                         updateIds(members.map { it.id }.toSet())
                     }
                 }.padding(9.dp), color = c.error)
             }
         }
-        GuideAction("＋ 添加账号", false) { editor = Member(UUID.randomUUID().toString(), "") }
+        GuideAction("＋ 添加账号", false) { editor = AccountMember(UUID.randomUUID().toString(), "") }
         GuideAction("登录所选账号（${selected.size}）", true) {
             when {
                 selected.isEmpty() -> notice("请至少选择一个账号")
-                "" in selected && members.firstOrNull()?.user.isNullOrBlank() -> editor = Member("", "")
+                "" in selected && members.firstOrNull()?.user.isNullOrBlank() -> editor = AccountMember("", "")
                 checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION) !=
                     android.content.pm.PackageManager.PERMISSION_GRANTED -> location.launch(arrayOf(
                         android.Manifest.permission.ACCESS_COARSE_LOCATION, android.Manifest.permission.ACCESS_FINE_LOCATION))
@@ -340,7 +370,7 @@ internal class MultiAccountActivity : ComponentActivity() {
             }
             Text(when {
                 submitted -> summary
-                ready -> "第 4 位自动提交。调整账号会清空已输入的数字。"
+                ready -> "本次：" + chosen.joinToString("、") { it.label } + "。输入第 4 位后提交。"
                 else -> "点网页完成验证，或取消勾选暂不参与的账号。"
             }, color = c.onBackground, lineHeight = 21.sp)
             if (submitted && pages.any { it.id !in targetIds && !it.finished })
@@ -390,24 +420,22 @@ internal class MultiAccountActivity : ComponentActivity() {
             }
         }
         if (ready || pending) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                repeat(4) { i ->
-                    Text(code.getOrNull(i)?.toString().orEmpty(), Modifier.weight(1f)
-                        .background(if (i == code.length) c.primary.copy(alpha = .15f) else c.surfaceContainer,
-                            RoundedCornerShape(14.dp)).padding(vertical = 8.dp), textAlign = TextAlign.Center,
-                        fontSize = 26.sp, lineHeight = 32.sp, fontWeight = FontWeight.Bold, color = c.primary)
+            val pad = remember { SignPad(this) { key ->
+                if (!submitted) {
+                    window.decorView.performHapticFeedback(android.view.HapticFeedbackConstants.KEYBOARD_TAP)
+                    keyPress(key)
                 }
-            }
-            listOf("1 2 3", "4 5 6", "7 8 9", "清除 0 退格").forEach { row ->
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    row.split(' ').forEach { k ->
-                        Text(k, Modifier.weight(1f).clip(RoundedCornerShape(17.dp)).background(c.surfaceContainer)
-                            .clickable(enabled = !submitted, role = Role.Button) { keyPress(k) }
-                            .padding(vertical = 13.dp), textAlign = TextAlign.Center, fontSize = 20.sp,
-                            color = if (submitted) c.onSurfaceVariantSummary else c.onSurfaceContainer)
-                    }
+            } }
+            AndroidView(modifier = Modifier.fillMaxWidth(), factory = { context ->
+                LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    addView(pad.display, LinearLayout.LayoutParams(-1, -2))
+                    addView(pad.grid, LinearLayout.LayoutParams(-1, -2))
                 }
-            }
+            }, update = {
+                pad.render(code)
+                for (i in 0 until pad.grid.childCount) pad.grid.getChildAt(i).isEnabled = !submitted
+            })
         }
         if (!pending) GuideAction("结束本轮并返回账号列表", false) { exitRound() }
     }

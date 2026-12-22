@@ -213,7 +213,7 @@ private fun MiMoSetup(
 
 @Composable
 internal fun AccountSetup(save: suspend (String, String) -> Boolean, back: () -> Unit, done: () -> Unit,
-    multi: Boolean = false, initialUser: String = "") {
+    multi: Boolean = false, initialUser: String = "", hasSavedPassword: Boolean = false) {
     val colors = MiuixTheme.colorScheme
     var user by remember { mutableStateOf(initialUser) }
     var password by remember { mutableStateOf("") }
@@ -233,10 +233,11 @@ internal fun AccountSetup(save: suspend (String, String) -> Boolean, back: () ->
             visualTransformation = if (secret) PasswordVisualTransformation() else VisualTransformation.None)
     }
     field("学号", user, false) { user = it }
-    field("数字杭电密码", password, true) { password = it }
+    val keepPassword = canKeepPassword(initialUser, user.trim(), hasSavedPassword)
+    field(if (keepPassword) "数字杭电密码（已保存，留空保留）" else "数字杭电密码", password, true) { password = it }
     if (error.isNotEmpty()) Text(error, color = colors.error)
     GuideAction(if (saving) "正在保存…" else if (multi) "保存账号" else "保存并登录", true) {
-        if (user.isBlank() || password.isEmpty()) error = "请填写学号和密码"
+        if (user.isBlank() || (password.isEmpty() && !keepPassword)) error = "请填写学号和密码"
         else if (!saving) saving = true
     }
     BackHandler(saving) { }

@@ -44,12 +44,18 @@ internal class AccountPage(
     private var active = false
     private var started = SystemClock.elapsedRealtime()
     private var loginError = false
+    private var documentReady = false
+    private var returnedToForm = false
     private var lastReady = 0L
     private val login = LoginSession(view, credentials,
         message = { if (!closed && attempt == null) status = it },
         manual = { ready = false },
         retry = { if (attempt == null) { loginError = true; ready = false; status = it } },
-        authenticated = { status = "已登录，正在检查签到页" }, isolatedUser = user)
+        authenticated = {
+            loginError = false
+            DebugLog.info("登录", "当前独立网页的用户信息已验证")
+            status = "已登录，正在检查签到页"
+        }, isolatedUser = user)
 
     init {
         try {
@@ -79,10 +85,28 @@ internal class AccountPage(
                         allowLateCheck = false
                         finish(BatchOutcome.UNKNOWN, "登录已过期，请核对学校记录")
                     }
-                    if (attempt == null) { loginError = false; login.navigating(url) }
+                    documentReady = false
+                    if (attempt == null) {
+                        loginError = false
+                        status = if (LoginSession.isAuth(url)) "正在加载统一认证页…" else "正在加载学校网页…"
+                        login.navigating(url)
+                    }
+                }
+                override fun onPageCommitVisible(v: WebView, url: String) {
+                    if (!closed && url.substringBefore('#') == v.url?.substringBefore('#')) documentReady = true
+                }
+                override fun onPageFinished(v: WebView, url: String) {
+                    onPageCommitVisible(v, url)
                 }
                 override fun onReceivedError(v: WebView, req: WebResourceRequest, error: WebResourceError) {
-                    if (req.isForMainFrame && !closed && attempt == null) login.failed("连接失败，请重新登录")
+                    if (req.isForMainFrame && !closed && attempt == null && req.url.toString().substringBefore('#') == v.url?.substringBefore('#'))
+                        login.failed("无法连接学校网页，请检查网络后刷新")
+                }
+                override fun onReceivedHttpError(v: WebView, req: WebResourceRequest, response: WebResourceResponse) {
+                    if (!closed && attempt == null && req.isForMainFrame && response.statusCode >= 500 &&
+                        req.url.toString().substringBefore('#') == v.url?.substringBefore('#')) {
+                        login.failed("学校服务暂时不可用（${response.statusCode}），请稍后重试")
+                    }
                 }
             }
             resume()
@@ -132,6 +156,8 @@ internal class AccountPage(
         nextProbe = 0L
         allowLateCheck = true
         receipt = RecordRepository(host).Receipt()
+        documentReady = false
+        returnedToForm = false
         status = "正在重新打开签到页"
         login.reset()
         if (active) login.resume()
@@ -149,10 +175,21 @@ internal class AccountPage(
             return
         }
         if (current == null) {
+            if (!documentReady) {
+                if (!loginError && now - started > 25000) status = "学校网页加载超时，请检查网络后刷新"
+                return
+            }
             login.check()
             if (!login.verified || !onForm() || now - lastReady > 1800) ready = false
             if (!login.verified || loginError) {
                 if (!loginError && now - started > 25000) status = "请打开网页检查登录或完成验证"
+                return
+            }
+            if (!onForm() && !returnedToForm && LoginSession.isSite(view.url) &&
+                view.url?.contains("#/sign/") == false) {
+                returnedToForm = true
+                status = "已登录，正在返回签到页…"
+                view.loadUrl(SignInjector.HOME_URL)
                 return
             }
         } else if (!LoginSession.isSite(view.url)) {
@@ -194,7 +231,7 @@ internal class AccountPage(
                     val data = Attendance.confirmed(detail) ?: return@evaluateJavascript
                     finish(BatchOutcome.SUCCESS, "签到成功  " + data.course, data)
                 }
-                BatchOutcome.REJECTED -> finish(BatchOutcome.REJECTED, "签到失败，请核对签到码和时间")
+                BatchOutcome.REJECTED -> finish(BatchOutcome.REJECTED, Attendance.rejectionMessage(detail))
                 BatchOutcome.INCOMPLETE -> finish(BatchOutcome.INCOMPLETE, "网页未填满四位码")
                 BatchOutcome.UNKNOWN -> finish(BatchOutcome.UNKNOWN, "未收到确认，请核对网页")
                 null -> if (!finished) status = when {

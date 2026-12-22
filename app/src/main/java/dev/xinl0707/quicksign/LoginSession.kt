@@ -48,6 +48,8 @@ internal class LoginSession(
     private var busy = false
     private var nextCheck = 0L
     private var attempts = 0
+    private var formSince = 0L
+    private var blankReloaded = false
     private val cycle = LoginCycle(credentials.credentialRevision(), credentials.autoLogin())
     private fun currentCredentials() = cycle.matches(credentials.credentialRevision(), credentials.autoLogin())
     private var redirects = 0
@@ -66,6 +68,7 @@ internal class LoginSession(
     fun failed(text: String) {
         if (blocked) return
         blocked = true
+        verified = false
         generation++
         busy = false
         DebugLog.warn("登录", text)
@@ -75,6 +78,7 @@ internal class LoginSession(
     fun reset() {
         // The guide can save credentials while this Activity stays resumed.
         cycle.restart(credentials.credentialRevision(), credentials.autoLogin())
+        blankReloaded = false
         navigating(null)
         DebugLog.info("登录", "重新检查会话")
         redirects = 0
@@ -105,6 +109,7 @@ internal class LoginSession(
         verified = false
         if (!cycle.submitted || !isAuth(url)) nextCheck = 0
         attempts = 0
+        formSince = 0L
         if (isSite(url)) DebugLog.info("登录", "开始加载签到页")
         if (!isAuth(url)) return
         DebugLog.info("登录", "进入数字杭电认证页")
@@ -144,7 +149,30 @@ internal class LoginSession(
                 }
                 if (cycle.submitted) return handOff("已提交登录，请查看认证结果或手动完成验证。", true)
                 if (!credentials.autoLogin()) return handOff("自动登录已关闭，请手动登录")
-                checkForm()
+                val now = SystemClock.elapsedRealtime()
+                if (formSince == 0L) formSince = now
+                if (now - formSince >= 24000) {
+                    handOff("认证页加载超时，请检查学校网络或打开网页查看。", true)
+                    return
+                }
+                evaluate("""(function(){
+                    if (!document.body || document.readyState === 'loading') return 'loading';
+                    if (document.querySelector('input,iframe,button') || document.body.innerText.trim()) return 'content';
+                    return window.__quickSignEdited || window.__quickSignFilled ? 'content' : 'blank';
+                })()""") { state ->
+                    when {
+                        state == "content" -> checkForm()
+                        state == "blank" && !blankReloaded && now - formSince >= 8000 -> {
+                            blankReloaded = true
+                            progress("认证页空白，正在重新加载一次…")
+                            view.reload()
+                        }
+                        else -> {
+                            if (now - formSince < 1000) progress("正在等待数字杭电认证页加载…")
+                            nextCheck = SystemClock.elapsedRealtime() + 500
+                        }
+                    }
+                }
             }
         }
     }
@@ -171,7 +199,7 @@ internal class LoginSession(
                         "ready" -> {
                             // Reserve the one click before a fast redirect can invalidate the JS callback.
                             cycle.submitted = true
-                            nextCheck = SystemClock.elapsedRealtime() + 4000
+                            nextCheck = SystemClock.elapsedRealtime() + 12000
                             progress("正在提交登录，请稍候…")
                             evaluate("$form($args, true)") { clicked ->
                                 when (clicked) {
@@ -192,8 +220,10 @@ internal class LoginSession(
                             attempts = 0
                             progress("账号已填写，等待登录按钮就绪…")
                         }
-                        "waiting", "invalid" -> if (++attempts >= 15)
-                            handOff("登录表单未就绪，可点重试或手动登录。", true)
+                        "waiting", "invalid" -> {
+                            if (++attempts == 1) progress("正在等待登录表单…")
+                            nextCheck = SystemClock.elapsedRealtime() + 500
+                        }
                         "edited" -> handOff("已暂停自动填写，请继续手动登录。")
                         "unstable" -> handOff("登录页反复清空输入框，请点重试。", true)
                         else -> handOff("无法安全填写当前表单，可重试或手动登录。", true)
@@ -227,10 +257,12 @@ internal class LoginSession(
                 verified = false
                 failed("学校返回的学号与所选账号不符，请重新登录")
             }
-            result == "ok" -> {
+            result == "ok:token" || result == "ok:cookie" -> {
                 val seconds = (now - lastProbeAt) / 1000.0
                 lastProbeAt = 0
-                DebugLog.info("登录", "会话检查通过，耗时 ${"%.2f".format(seconds)} 秒")
+                val method = if (result == "ok:token") "携带会话令牌" else "仅使用同源 Cookie"
+                DebugLog.info("登录", "会话检查通过（$method），耗时 ${"%.2f".format(seconds)} 秒")
+                blankReloaded = false
                 nextCheck = now + 300000
                 val recovered = failures > 0
                 failures = 0
@@ -263,6 +295,7 @@ internal class LoginSession(
                     "network" -> "无法连接学校服务"
                     else -> "学校返回的登录信息无法识别"
                 }
+                verified = false
                 if (failures >= 3) return failed("$reason。已保留会话，请稍后重试。")
                 nextCheck = now + failures * 2000L
                 progress("$reason，${failures * 2} 秒后重试…")

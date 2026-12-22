@@ -45,10 +45,12 @@
                 }
                 if (body.success === false || Number(body.code) >= 400) return 'invalid';
                 const expected = /*expectedUser*/ null;
-                const info = body.data || body;
+                const info = body.data === undefined ? body : body.data;
+                if (!info || typeof info !== 'object' || Array.isArray(info)) return 'invalid';
                 const number = info.studentNo || info.studentNumber || info.xh;
                 if (expected && number && String(number).trim() !== expected) return 'mismatch';
-                return 'ok';
+                if (!number && !info.id && !info.userId && !info.userid && !info.username && !info.account) return 'invalid';
+                return value ? 'ok:token' : 'ok:cookie';
             });
         });
     }

@@ -36,13 +36,16 @@ internal data class Attendance(val course: String, val hours: String, val ratio:
         private val counts = Regex("""正常\s*(\d+).*?请假\s*(\d+).*?迟到\s*(\d+).*?旷课\s*(\d+)""",
             RegexOption.DOT_MATCHES_ALL)
 
-        private val failureLines = setOf("签到失败", "签到码无效", "签到码错误")
+        private val failure = Regex("""(?:签到码(?:不存在|错误|无效)|签到失败)(?:[，,。!！、：:~～]*不要玩我)?[，,。!！~～.]*""")
         fun rejected(text: String): Boolean = "正在验证" !in text && text.lineSequence().any {
-            it.trim() in failureLines
+            failure.matches(it.filterNot(Char::isWhitespace))
         }
 
+        fun rejectionMessage(text: String) = if ("不存在" in text) "签到码不存在，请核对后重新输入。"
+            else "学校提示签到失败，请核对签到码和签到时间。"
+
         fun confirmed(text: String): Attendance? {
-            if ("正在验证" in text || "签到码错误" in text || "签到失败" in text || "签到码无效" in text) return null
+            if (rejected(text) || "正在验证" in text || "签到码错误" in text || "签到失败" in text || "签到码无效" in text) return null
             val lines = text.lineSequence().map(String::trim).filter(String::isNotEmpty).toList()
             val index = lines.indexOf("签到完成")
             if (index < 0) return null
