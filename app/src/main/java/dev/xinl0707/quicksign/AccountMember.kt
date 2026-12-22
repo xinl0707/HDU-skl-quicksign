@@ -27,5 +27,6 @@ internal fun distinguishAccounts(members: List<AccountMember>): List<AccountMemb
     }
 }
 
-internal fun canKeepPassword(original: String, edited: String, saved: Boolean) =
-    saved && original.isNotBlank() && original == edited
+// Never carry an existing secret to a different login, even after the user changes back.
+internal fun passwordAfterUserEdit(previous: String, next: String, password: String): String =
+    if (previous.trim() == next.trim()) password else ""

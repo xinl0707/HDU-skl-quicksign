@@ -45,7 +45,8 @@ internal class SignPad(private val host: Activity, onKey: (String) -> Unit) {
 
     init {
         val palette = ThemePalette.palette(host.themeStyle(), host.systemNightMode())
-        // Empty slots intentionally have no placeholder glyph.
+        val compact = host.resources.configuration.screenHeightDp < 720
+        val slotSize = dp(if (compact) 46 else 58)
         display = LinearLayout(host).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
@@ -53,16 +54,16 @@ internal class SignPad(private val host: Activity, onKey: (String) -> Unit) {
         for (i in 0 until 4) {
             val slot = FrameLayout(host).apply { background = host.padShape(palette.light, 16) }
             val digit = TextView(host).apply {
-                textSize = 42f
+                textSize = if (compact) 32f else 42f
                 setTextColor(palette.accent)
                 gravity = Gravity.CENTER
                 includeFontPadding = false   // 去掉字体上下内边距，数字与槽更贴近、视觉更居中
                 setTypeface(android.graphics.Typeface.DEFAULT_BOLD)
                 visibility = View.INVISIBLE
             }
-            slot.addView(digit, FrameLayout.LayoutParams(dp(52), dp(56), Gravity.CENTER))
+            slot.addView(digit, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
             codeDigitViews.add(digit)
-            display.addView(slot, LinearLayout.LayoutParams(dp(58), dp(58)).apply {
+            display.addView(slot, LinearLayout.LayoutParams(slotSize, slotSize).apply {
                 marginStart = dp(4)
                 marginEnd = dp(4)
             })
@@ -70,7 +71,8 @@ internal class SignPad(private val host: Activity, onKey: (String) -> Unit) {
         grid = GridLayout(host).apply {
             columnCount = 3
             rowCount = 4
-            setPadding(dp(16), dp(6), dp(16), dp(6))
+            val inset = dp(if (compact) 2 else 6)
+            setPadding(dp(16), inset, dp(16), inset)
         }
         // 数字键盘：清除 + 0 + 退格（0 居中，退格/清除对调：清除在左、退格在右），输满 4 位再注入
         val panelDigits = listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "clear", "0", "del")
@@ -93,9 +95,10 @@ internal class SignPad(private val host: Activity, onKey: (String) -> Unit) {
             }
             val lp = GridLayout.LayoutParams()
             lp.width = 0
-            lp.height = dp(if (host.resources.configuration.screenHeightDp < 720) 50 else 60)
+            lp.height = dp(if (compact) 48 else 60)
             lp.columnSpec = GridLayout.spec(GridLayout.UNDEFINED, 1, 1f)
-            lp.setMargins(dp(5), dp(4), dp(5), dp(4))
+            val gap = dp(if (compact) 2 else 4)
+            lp.setMargins(dp(5), gap, dp(5), gap)
             grid.addView(b, lp)
         }
     }

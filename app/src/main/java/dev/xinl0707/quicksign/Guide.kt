@@ -213,18 +213,18 @@ private fun MiMoSetup(
 
 @Composable
 internal fun AccountSetup(save: suspend (String, String) -> Boolean, back: () -> Unit, done: () -> Unit,
-    multi: Boolean = false, initialUser: String = "", hasSavedPassword: Boolean = false) {
+    multi: Boolean = false, initialUser: String = "", initialPassword: String = "") {
     val colors = MiuixTheme.colorScheme
     var user by remember { mutableStateOf(initialUser) }
-    var password by remember { mutableStateOf("") }
+    var password by remember { mutableStateOf(initialPassword) }
     var error by remember { mutableStateOf("") }
     var saving by remember { mutableStateOf(false) }
-    Text(if (multi) "保存签到账号" else "登录数字杭电", fontSize = 27.sp, fontWeight = FontWeight.Bold, color = colors.onBackground)
-    Text(if (multi) "学号和密码将加密保存在本机。仅在勾选并开始登录后使用，验证码由本人完成。" else "仅在点保存后，应用才会加密保存学号和密码，并开启自动登录。可随时在「设置 → 账号」关闭。",
+    if (!multi) Text("登录数字杭电", fontSize = 27.sp, fontWeight = FontWeight.Bold, color = colors.onBackground)
+    Text(if (multi) "学号和密码仅加密保存在本机。更换学号后，请重新输入密码。" else "仅在点保存后，应用才会加密保存学号和密码，并开启自动登录。可随时在「设置 → 账号」关闭。",
         color = colors.onSurfaceVariantSummary, lineHeight = 22.sp)
     @Composable fun field(title: String, value: String, secret: Boolean, change: (String) -> Unit) {
         Text(title, color = colors.onBackground, fontWeight = FontWeight.Bold)
-        BasicTextField(value, onValueChange = { error = ""; change(it) },
+        BasicTextField(value, onValueChange = { error = ""; change(it) }, enabled = !saving,
             modifier = Modifier.fillMaxWidth().background(colors.surfaceContainer, RoundedCornerShape(18.dp))
                 .padding(17.dp), singleLine = true,
             textStyle = TextStyle(color = colors.onSurfaceContainer, fontSize = 17.sp),
@@ -232,12 +232,14 @@ internal fun AccountSetup(save: suspend (String, String) -> Boolean, back: () ->
             keyboardOptions = KeyboardOptions(keyboardType = if (secret) KeyboardType.Password else KeyboardType.Text),
             visualTransformation = if (secret) PasswordVisualTransformation() else VisualTransformation.None)
     }
-    field("学号", user, false) { user = it }
-    val keepPassword = canKeepPassword(initialUser, user.trim(), hasSavedPassword)
-    field(if (keepPassword) "数字杭电密码（已保存，留空保留）" else "数字杭电密码", password, true) { password = it }
+    field("学号", user, false) { next ->
+        password = passwordAfterUserEdit(user, next, password)
+        user = next
+    }
+    field("数字杭电密码", password, true) { password = it }
     if (error.isNotEmpty()) Text(error, color = colors.error)
     GuideAction(if (saving) "正在保存…" else if (multi) "保存账号" else "保存并登录", true) {
-        if (user.isBlank() || (password.isEmpty() && !keepPassword)) error = "请填写学号和密码"
+        if (user.isBlank() || password.isEmpty()) error = "请填写学号和密码"
         else if (!saving) saving = true
     }
     BackHandler(saving) { }
@@ -249,7 +251,7 @@ internal fun AccountSetup(save: suspend (String, String) -> Boolean, back: () ->
                 saving = false
             }
         }
-    } else GuideAction(if (multi) "返回账号列表" else "返回选择登录方式", false, back)
+    } else if (!multi) GuideAction("返回选择登录方式", false, back)
 }
 
 @Composable

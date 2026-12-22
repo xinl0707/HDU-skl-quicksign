@@ -6,10 +6,11 @@ import org.junit.Test
 
 class AccountMemberTest {
     @Test fun passwordNeverFollowsAnEditedStudentNumber() {
-        assertEquals(true, canKeepPassword("1001", "1001", true))
-        assertFalse(canKeepPassword("1001", "1002", true))
-        assertFalse(canKeepPassword("1001", "1001", false))
-        assertFalse(canKeepPassword("", "", true))
+        assertEquals("saved", passwordAfterUserEdit("1001", "1001 ", "saved"))
+        val cleared = passwordAfterUserEdit("1001", "1002", "saved")
+        assertEquals("", cleared)
+        assertEquals("", passwordAfterUserEdit("1002", "1001", cleared))
+        assertEquals("", passwordAfterUserEdit("", "1001", ""))
     }
 
     @Test fun rejectionAndTimeoutAreDifferentOutcomes() {

@@ -95,6 +95,7 @@ class MainActivity : ComponentActivity() {
     private var loginNotice: String? = null
 
     // 顶部栏：返回面板按钮（网页显示时可用）+ 设置入口（右上角圆形按钮）
+    private lateinit var homeTitle: TextView
     private lateinit var backPanelBtn: Button
 
     // 原生签到面板（默认显示，网页隐藏后台加载；需要时点按钮展示网页）
@@ -450,13 +451,15 @@ class MainActivity : ComponentActivity() {
                 startActivity(Intent(this@MainActivity, SettingsActivity::class.java))
             }
         }
+        val compact = resources.configuration.screenHeightDp < 720
         val titleBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             // 顶部间距沿用 v3.2.0（紧凑）：不加状态栏额外下推，避免标题离顶部过远
-            setPadding(dp(18), dp(8), dp(14), dp(8))
+            val inset = dp(if (compact) 4 else 8)
+            setPadding(dp(18), inset, dp(14), inset)
         }
-        titleBar.addView(TextView(this).apply {
+        homeTitle = TextView(this).apply {
             text = "上课啦"
             textSize = 23f
             maxLines = 1
@@ -464,23 +467,29 @@ class MainActivity : ComponentActivity() {
             setTextColor(TEXT)
             letterSpacing = 0.02f
             setTypeface(android.graphics.Typeface.DEFAULT_BOLD)
-        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        titleBar.addView(backPanelBtn, LinearLayout.LayoutParams(dp(64), dp(48)).apply { rightMargin = dp(8) })
-        // 更新提示徽标：默认隐藏，开屏静默检测到新版本时显示红色"更新"，检测失败显示灰色"检查失败"
+        }
+        val heading = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(homeTitle, LinearLayout.LayoutParams(-2, -2))
+            addView(backPanelBtn, LinearLayout.LayoutParams(dp(64), dp(48)))
+        }
+        titleBar.addView(heading, LinearLayout.LayoutParams(0, dp(48), 1f))
         updateBadge = TextView(this).apply {
             text = "更新"
-            textSize = 11f
+            maxLines = 1
+            setAutoSizeTextTypeUniformWithConfiguration(10, 12, 1, TypedValue.COMPLEX_UNIT_SP)
             setTextColor(0xFFFFFFFF.toInt())
             gravity = Gravity.CENTER
             background = roundedBg(0xFFE5484D.toInt(), 10)
-            setPadding(dp(8), dp(4), dp(8), dp(4))
+            setPadding(dp(4), dp(4), dp(4), dp(4))
             visibility = View.GONE
             isClickable = true
             setOnClickListener { onUpdateBadgeClick() }
         }
-        titleBar.addView(updateBadge, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.WRAP_CONTENT, dp(28)
-        ).apply { rightMargin = dp(8) })
+        heading.addView(updateBadge, LinearLayout.LayoutParams(dp(56), dp(32)).apply {
+            marginStart = dp(6)
+        })
         titleBar.addView(button("多账号", LIGHT, ACCENT).apply {
             setOnClickListener {
                 if (!codeSubmitting && !previewActive)
@@ -507,11 +516,11 @@ class MainActivity : ComponentActivity() {
         }
         panelTitleText = TextView(this).apply {
             text = "正在连接"
-            textSize = 24f
+            textSize = if (compact) 19f else 24f
             setTextColor(SUB)
             gravity = Gravity.CENTER
             setTypeface(android.graphics.Typeface.DEFAULT_BOLD)
-            setPadding(dp(0), dp(22), dp(0), dp(4))
+            setPadding(0, dp(if (compact) 8 else 16), 0, dp(if (compact) 0 else 4))
         }
         signPanel.addView(panelTitleText, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
 
@@ -523,46 +532,54 @@ class MainActivity : ComponentActivity() {
             setTypeface(android.graphics.Typeface.DEFAULT_BOLD)
             setPadding(dp(0), dp(2), dp(0), dp(2))
         }
-        signPanel.addView(clockText, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        ))
-
-        // 经纬度显示（时间下方，N/S/E/W + 度数，一位小数）
         locDisplayText = TextView(this).apply {
             text = "定位中"
             textSize = 12f
             setTextColor(SUB)
             gravity = Gravity.CENTER
-            setPadding(dp(0), dp(0), dp(0), dp(6))
+            setPadding(0, dp(2), 0, dp(2))
         }
-        signPanel.addView(locDisplayText, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        ))
+        val meta = LinearLayout(this).apply {
+            gravity = Gravity.CENTER
+            orientation = if (resources.configuration.fontScale > 1.25f) LinearLayout.VERTICAL
+                else LinearLayout.HORIZONTAL
+            addView(clockText, LinearLayout.LayoutParams(-2, -2))
+            addView(locDisplayText, LinearLayout.LayoutParams(-2, -2).apply {
+                if (orientation == LinearLayout.HORIZONTAL) marginStart = dp(12)
+            })
+        }
+        signPanel.addView(meta, LinearLayout.LayoutParams(-1, -2).apply {
+            setMargins(dp(14), 0, dp(14), dp(if (compact) 3 else 8))
+        })
 
         // 当前课程卡片（依据杭电助手订阅课表动态显示；下课后 5 分钟内仍显示该课，防下课点名）
         courseText = TextView(this).apply {
             text = "当前无课"
-            maxLines = 2
+            maxLines = if (compact) 1 else 2
             ellipsize = android.text.TextUtils.TruncateAt.END
-            textSize = 18f
+            textSize = if (compact) 15f else 18f
             setTextColor(TEXT)
             gravity = Gravity.CENTER
             setTypeface(android.graphics.Typeface.DEFAULT_BOLD)
-            setPadding(dp(0), dp(8), dp(0), dp(2))
+            setPadding(0, dp(if (compact) 4 else 8), 0, dp(2))
         }
-        signPanel.addView(courseText, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        ))
         courseDetailText = TextView(this).apply {
             text = ""
             textSize = 13f
             setTextColor(SUB)
             gravity = Gravity.CENTER
-            setPadding(dp(0), dp(0), dp(0), dp(10))
+            setPadding(0, 0, 0, dp(if (compact) 4 else 10))
         }
-        signPanel.addView(courseDetailText, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        ))
+        val courseCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBg(LIGHT, 16)
+            setPadding(dp(12), 0, dp(12), 0)
+            addView(courseText, LinearLayout.LayoutParams(-1, -2))
+            addView(courseDetailText, LinearLayout.LayoutParams(-1, -2))
+        }
+        signPanel.addView(courseCard, LinearLayout.LayoutParams(-1, -2).apply {
+            setMargins(dp(20), 0, dp(20), dp(if (compact) 6 else 14))
+        })
 
         signPad = SignPad(this) { vibrate(); onPanelKey(it) }
         panelCodeDisplay = signPad.display
@@ -609,7 +626,7 @@ class MainActivity : ComponentActivity() {
         ).apply { marginStart = dp(5) })
         signPanel.addView(bottomRow, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { leftMargin = dp(16); rightMargin = dp(16); topMargin = dp(6); bottomMargin = dp(8) })
+        ).apply { leftMargin = dp(16); rightMargin = dp(16); topMargin = dp(if (compact) 2 else 6); bottomMargin = dp(if (compact) 2 else 8) })
 
         // 声波条：双卡下方，录音状态隐式指示（不显示"正在监听"文字，低调）
         // 监听中 7 条波形起伏动画（强调色）；点击临时暂停（条变灰静止），再点继续；离开界面再回来自动恢复
@@ -657,7 +674,8 @@ class MainActivity : ComponentActivity() {
         val signPanelWrap = ScrollView(this).apply {
             isFillViewport = true
             clipToPadding = false
-            setPadding(dp(14), dp(10), dp(14), dp(10))
+            val inset = dp(if (compact) 4 else 10)
+            setPadding(dp(14), inset, dp(14), inset)
             addView(signPanel, FrameLayout.LayoutParams(-1, -2))
         }
         this.signPanelWrap = signPanelWrap
@@ -682,7 +700,8 @@ class MainActivity : ComponentActivity() {
         val statusBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             background = roundedBg(CARD, 16)
-            setPadding(dp(14), dp(9), dp(14), dp(9))
+            val inset = dp(if (compact) 6 else 9)
+            setPadding(dp(14), inset, dp(14), inset)
             addView(statusText, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
             retryLogin = button("重试", LIGHT, ACCENT).apply {
                 visibility = View.GONE
@@ -1310,6 +1329,7 @@ class MainActivity : ComponentActivity() {
         webView.visibility = View.GONE
         signPanelWrap?.reveal(true)
         signPanel.visibility = View.VISIBLE
+        homeTitle.visibility = View.VISIBLE
         backPanelBtn.visibility = View.GONE
         toggleWebBtn.text = "查看网页"
         manualCode = ""
@@ -1395,6 +1415,7 @@ class MainActivity : ComponentActivity() {
         webView.reveal(true)
         signPanelWrap?.visibility = View.GONE   // 必须隐藏外层容器，否则空容器仍占一半屏
         signPanel.visibility = View.GONE
+        homeTitle.visibility = View.GONE
         backPanelBtn.visibility = View.VISIBLE
         toggleWebBtn.text = "返回签到页"
     }
@@ -1727,8 +1748,8 @@ class MainActivity : ComponentActivity() {
         } else {
             if (scheduleCourses.isEmpty()) {
                 val hasIcs = !credStore.scheduleCacheIcs().isNullOrBlank()
-                courseText.text = if (hasIcs) "当前无课" else "当前无课（课表未导入）"
-                courseDetailText.text = if (hasIcs) "" else "右上角设置 → 导入课表（ICS 文件）"
+                courseText.text = if (hasIcs) "当前无课" else "尚未导入课表"
+                courseDetailText.text = if (hasIcs) "" else "在设置中导入课表，即可查看课程"
             } else {
                 // 无当前课：若接下来还有课，做下一节课提醒（当天只显示时间，跨天补日期）
                 val next = scheduleCourses.firstOrNull { it.start > now }
@@ -2143,6 +2164,7 @@ class MainActivity : ComponentActivity() {
                     if (info != null) {
                         updateInfo = info
                         updateBadge?.text = "更新"
+                        updateBadge?.contentDescription = "查看应用更新"
                         updateBadge?.setTextColor(0xFFFFFFFF.toInt())
                         updateBadge?.background = roundedBg(0xFFE5484D.toInt(), 10)
                         updateBadge?.visibility = View.VISIBLE
@@ -2153,9 +2175,10 @@ class MainActivity : ComponentActivity() {
                     }
                 }.onFailure { e ->
                     updateInfo = null
-                    updateBadge?.text = "检查失败"
-                    updateBadge?.setTextColor(0xFF8B949E.toInt())
-                    updateBadge?.background = roundedBg(0xFF2D333B.toInt(), 10)
+                    updateBadge?.text = "检查更新"
+                    updateBadge?.contentDescription = "检查更新失败，点按重试"
+                    updateBadge?.setTextColor(SUB)
+                    updateBadge?.background = roundedBg(LIGHT, 10)
                     updateBadge?.visibility = View.VISIBLE
                     DebugLog.warn("更新", "检查更新失败")
                 }
