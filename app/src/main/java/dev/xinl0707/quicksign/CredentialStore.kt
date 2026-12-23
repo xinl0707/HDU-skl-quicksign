@@ -16,7 +16,7 @@ import javax.crypto.spec.GCMParameterSpec
  * 使用 Android Keystore 生成 AES-256 密钥，AES/GCM 加密后再写入 SharedPreferences，
  * 密钥不出安全芯片，即使设备被 root 也无法直接读出明文密码。
  */
-class CredentialStore(context: Context, accountId: String = "") {
+class CredentialStore(context: Context, private val accountId: String = "") {
 
     private val prefs: SharedPreferences =
         context.getSharedPreferences("quicksign_creds" + accountId, Context.MODE_PRIVATE)
@@ -65,7 +65,14 @@ class CredentialStore(context: Context, accountId: String = "") {
     fun save(username: String, password: String) {
         val previous = this.username()
         val edit = prefs.edit()
-        if (previous != null && previous != username) edit.putBoolean("resetSession", true)
+        if (previous != username) {
+            if (accountId.isEmpty()) {
+                // Even a manual web login without saved credentials may have an existing session.
+                edit.putBoolean("resetSession", true)
+            } else {
+                edit.putString("webProfile", newProfile())
+            }
+        }
         edit.putLong("credentialRevision", credentialRevision() + 1)
             .putString("username", encrypt(username))
             .putString("password", encrypt(password))
@@ -82,8 +89,23 @@ class CredentialStore(context: Context, accountId: String = "") {
     fun autoLogin(): Boolean = prefs.getBoolean("autoLogin", true)
     fun setAutoLogin(enabled: Boolean) = prefs.edit().putBoolean("autoLogin", enabled).apply()
 
+    private fun newProfile() = "qs_account_" + java.util.UUID.randomUUID()
+
+    // No student number, password or session token is used as a browser profile name.
+    internal fun browserProfile(): String? {
+        if (accountId.isEmpty()) return null
+        return prefs.getString("webProfile", null) ?: newProfile().also {
+            prefs.edit().putString("webProfile", it).apply()
+        }
+    }
+
+    internal fun forgetBrowserProfile() {
+        check(accountId.isNotEmpty())
+        prefs.edit().putString("webProfile", newProfile()).apply()
+    }
+
     fun clear() {
-        prefs.edit().remove("username").remove("password").apply()
+        prefs.edit().remove("username").remove("password").remove("webProfile").apply()
     }
 
     // ------------------------------------------------------------------ 语音引擎配置

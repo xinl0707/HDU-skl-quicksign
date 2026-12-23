@@ -264,9 +264,6 @@ class MainActivity : ComponentActivity() {
             showSignPanel()
             webViewStarted = true
             openAccount()
-            if (!credStore.autoLogin()) {
-                statusText.text = "自动登录已关闭，请在网页登录"
-            }
             // 开屏静默检查更新：不阻塞主流程，有更新在设置旁显示红色"更新"徽标，失败显示"检查失败"
             val ver = try { packageManager.getPackageInfo(packageName, 0).versionName ?: "?" } catch (e: Exception) { "?" }
             opLog("系统", "App 启动完成，界面就绪（版本 $ver）")
@@ -320,7 +317,10 @@ class MainActivity : ComponentActivity() {
         if (signPanelShown && !credStore.needsSessionReset()) maybeAutoListen()
         // 底部状态栏可见性按设置开关刷新（设置页切换后返回生效）
         statusWrap?.visibility = if (credStore.hideStatusBar() && loginNotice == null) View.GONE else View.VISIBLE
-        if (credStore.needsSessionReset()) openAccount()
+        if (returningFromAccounts || credStore.needsSessionReset()) {
+            returningFromAccounts = false
+            openAccount()
+        }
         // 从设置页返回：重新读取课表缓存（设置页导入新课表后立即生效，无需重启 App）
         refreshScheduleFromStore()
         if (webViewStarted) checkUpdateSilent()
@@ -354,7 +354,7 @@ class MainActivity : ComponentActivity() {
             } else {
                 previewActive = false
                 sheet(if (type == "invalid") "演示 · 签到失败" else "演示 · 未收到确认",
-                    if (type == "invalid") "签到码不存在，请核对后重新输入。" else "网络响应较慢，请先查看学校考勤记录。",
+                    if (type == "invalid") Attendance.rejectionMessage("签到码不存在，不要玩我！") else "网络响应较慢，请先查看学校考勤记录。",
                     primary = "结束演示", cancel = null, attention = true)
             }
         }, 2100)
@@ -492,8 +492,22 @@ class MainActivity : ComponentActivity() {
         })
         titleBar.addView(button("多账号", LIGHT, ACCENT).apply {
             setOnClickListener {
-                if (!codeSubmitting && !previewActive)
+                if (!codeSubmitting && submission == null && !previewActive && !resettingSession) {
+                    returningFromAccounts = true
+                    stopListeningQuiet()
+                    pollEpoch++
+                    pollRunning = false
+                    pageGeneration++
+                    documentReady = false
+                    signReady = false
+                    manualCode = ""
+                    pendingPanelCode = ""
+                    login.pause()
+                    login.navigating(null)
+                    webView.stopLoading()
+                    webView.loadUrl("about:blank")
                     startActivity(Intent(this@MainActivity, MultiAccountActivity::class.java))
+                }
             }
         }, LinearLayout.LayoutParams(dp(76), dp(48)).apply { rightMargin = dp(6) })
         titleBar.addView(settingsBtn, LinearLayout.LayoutParams(dp(64), dp(48)))
@@ -1338,7 +1352,7 @@ class MainActivity : ComponentActivity() {
         // 回到键盘面板时，后台网页自动跳回签到页（否则停留在课表/考勤等页面，面板一直显示加载中）。
         // 若正在 SSO 登录页则打断登录流程，不动
         val cur = webView.url ?: ""
-        if (webViewStarted && LoginSession.isSite(cur) && !signResultShown && submission == null && Uri.parse(cur).fragment?.substringBefore('?') != "/sign/in") {
+        if (webViewStarted && cur != LoginSession.CHECK_URL && LoginSession.isSite(cur) && !signResultShown && submission == null && Uri.parse(cur).fragment?.substringBefore('?') != "/sign/in") {
             webView.loadUrl(SignInjector.HOME_URL)
         }
     }
@@ -1473,6 +1487,7 @@ class MainActivity : ComponentActivity() {
 
     // ------------------------------------------------------------------ WebView
 
+    private var returningFromAccounts = false
     private var resettingSession = false
 
     private fun openAccount() {
@@ -1484,7 +1499,7 @@ class MainActivity : ComponentActivity() {
         loginFlowPending = true
         pageGeneration++
         if (!credStore.needsSessionReset()) {
-            webView.loadUrl(SignInjector.HOME_URL)
+            login.open()
             return
         }
         finishSubmission(SignRecord.STATUS_INVALID)
@@ -1517,15 +1532,13 @@ class MainActivity : ComponentActivity() {
         webView = WebView(this).apply { visibility = visible }
         parent.addView(webView, index, params)
         setupWebView()
-        android.webkit.WebStorage.getInstance().deleteAllData()
-        android.webkit.CookieManager.getInstance().removeAllCookies {
-            if (isDestroyed || isFinishing) return@removeAllCookies
+        LoginSession.clearPrimary {
+            if (isDestroyed || isFinishing) return@clearPrimary
             resettingSession = false
             credStore.setSessionReset(false)
-            LoginSession.flush()
             if (!isPaused) login.resume()
             statusText.text = "正在重新登录数字杭电…"
-            webView.loadUrl(SignInjector.HOME_URL)
+            login.open()
         }
     }
 
@@ -1617,6 +1630,9 @@ class MainActivity : ComponentActivity() {
         }
 
         webView.webViewClient = object : WebViewClient() {
+            override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest) =
+                LoginSession.localCheckPage(request)
+
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                 val url = request?.url?.toString() ?: return false
                 return handleUrl(url)
@@ -1660,7 +1676,7 @@ class MainActivity : ComponentActivity() {
                 handler.postDelayed({
                     if (page == pageGeneration && !resettingSession && !isDestroyed && !isPaused) {
                         if (!documentReady) login.failed("网页加载时间过长。请检查网络，或点「重试」。")
-                        else if (login.verified && signPanelShown && !signReady && !prevSigned && !signResultShown) {
+                        else if (login.verified && signPanelShown && signPageFirstSeenAt == 0L && !signReady && !prevSigned && !signResultShown) {
                             login.failed("已登录，但签到页未加载完成。请重试或查看网页。")
                         }
                     }
@@ -1779,7 +1795,7 @@ class MainActivity : ComponentActivity() {
         }
         val curUrl = webView.url ?: ""
         login.check()
-        if (!LoginSession.isSite(curUrl)) {
+        if (curUrl == LoginSession.CHECK_URL || !LoginSession.isSite(curUrl)) {
             handler.postDelayed({ pollTick(epoch) }, POLL_INTERVAL)
             return
         }
@@ -1937,7 +1953,7 @@ class MainActivity : ComponentActivity() {
         // 已登录但不在签到页（含认证回跳后 URL 无 #/ 片段或停在课表/根路由）→ 整页导航回签到页；
         // 只在 probe ok（登录成功、页面加载完成）时调用，不会循环
         val u = webView.url ?: ""
-        if (LoginSession.isSite(u) && !u.contains("#/sign/")) {
+        if (u != LoginSession.CHECK_URL && LoginSession.isSite(u) && !u.contains("#/sign/")) {
             webView.loadUrl(SignInjector.HOME_URL)
         }
     }

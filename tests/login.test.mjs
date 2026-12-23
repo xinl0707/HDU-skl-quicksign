@@ -82,7 +82,9 @@ async function probe(token, replies, user = null) {
     const calls = [];
     const ctx = {
         window: {}, URL, location: { origin: 'https://skl.hdu.edu.cn' },
-        localStorage: { getItem: () => token }, setTimeout, clearTimeout,
+        localStorage: { getItem: () => token, removeItem: key => {
+            if (key === 'sessionId') token = '';
+        } }, setTimeout, clearTimeout,
         async fetch(url, options) {
             calls.push(options);
             const [status, body] = replies.shift();
@@ -92,7 +94,7 @@ async function probe(token, replies, user = null) {
     assert.equal(runInNewContext(script, ctx), 'pending');
     assert.equal(runInNewContext(script, ctx), 'pending');
     await new Promise(resolve => setImmediate(resolve));
-    return { result: runInNewContext(script, ctx), calls };
+    return { result: runInNewContext(script, ctx), calls, token };
 }
 
 test('reuse session and keep token intact, only one in-flight request', async () => {
@@ -185,3 +187,29 @@ test('HTTP 200 without user data does not prove login', async () => {
     for (const body of [{}, {data:null}, {success:true}, {data:[]}, {msg:'认证中'}])
         assert.equal((await probe('', [[200, body]])).result, 'invalid')
 })
+
+test('discard only a rejected token with a verified cookie replacement', async () => {
+    assert.equal((await probe('old', [[401, {}], [200, {id: 1}]])).token, '');
+    assert.equal((await probe('valid', [[200, {id: 1}]])).token, 'valid');
+    for (const reply of [[503, {}], [200, {xh: 'other'}], [200, {}], [401, {}]]) {
+        assert.equal((await probe('old', [[401, {}], reply], 'user')).token, 'old');
+    }
+});
+
+test('bare 401 has no external redirect and is distinct from a service failure', async () => {
+    assert.equal((await probe('', [[401, {}]])).result, 'expired');
+    assert.equal((await probe('valid', [[502, {}]])).result, 'network');
+});
+
+test('SKL top-level id, not classNo or userName, identifies an eight-digit student login', async () => {
+    const user = '10000001';
+    const other = '10000002';
+    const response = { id: user, classNo: other, userName: 'student' };
+    assert.equal((await probe('valid', [[200, response]], user)).result, 'ok:token');
+    assert.equal((await probe('valid', [[200, response]], other)).result, 'mismatch');
+    assert.equal((await probe('', [[200, {data: {id: 10000001}}]], user)).result, 'ok:cookie');
+    assert.equal((await probe('', [[200, {username: 'unknown'}]], user)).result, 'invalid');
+    const stale = await probe('stale', [[401, {}], [200, response]], other);
+    assert.equal(stale.result, 'mismatch');
+    assert.equal(stale.token, 'stale');
+});

@@ -41,8 +41,11 @@ internal data class Attendance(val course: String, val hours: String, val ratio:
             failure.matches(it.filterNot(Char::isWhitespace))
         }
 
-        fun rejectionMessage(text: String) = if ("不存在" in text) "签到码不存在，请核对后重新输入。"
-            else "学校提示签到失败，请核对签到码和签到时间。"
+        fun rejectionMessage(text: String) = when {
+            "不存在" in text && "不要玩我" in text -> "签到码不存在，不要玩我！"
+            "不存在" in text -> "签到码不存在，请核对后重新输入。"
+            else -> "学校提示签到失败，请核对签到码和签到时间。"
+        }
 
         fun confirmed(text: String): Attendance? {
             if (rejected(text) || "正在验证" in text || "签到码错误" in text || "签到失败" in text || "签到码无效" in text) return null

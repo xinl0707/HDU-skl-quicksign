@@ -7,6 +7,10 @@
     try { token = localStorage.getItem('sessionId') || ''; } catch (_) {}
     if (previous && previous.current() && Date.now() - previous.start < 12000) {
         if (previous.result) delete window.__quickSignProbe;
+        // Only discard a rejected token after a successful, identity-checked cookie retry.
+        if (previous.result === 'ok:cookie' && token) {
+            try { localStorage.removeItem('sessionId'); } catch (_) {}
+        }
         return previous.result || 'pending';
     }
     var state = window.__quickSignProbe = {
@@ -30,11 +34,13 @@
             if (state.result) return;
             if (response.status === 401 && value) return request('');
             if (response.status !== 200 && response.status !== 401) return 'network';
-            return response.json().then(function (body) {
+            return response.json().catch(function () { return null; }).then(function (body) {
+                if (response.status === 401 && !body) return 'expired';
                 if (!body || typeof body !== 'object' || Array.isArray(body)) return 'invalid';
                 var target = body.url || (body.data && body.data.url);
                 if (response.status === 401 || Number(body.code) === 401) {
                     if (value) return request('');
+                    if (target == null) return 'expired';
                     if (typeof target !== 'string') return 'invalid';
                     try {
                         var url = new URL(target);
@@ -47,8 +53,13 @@
                 const expected = /*expectedUser*/ null;
                 const info = body.data === undefined ? body : body.data;
                 if (!info || typeof info !== 'object' || Array.isArray(info)) return 'invalid';
+                // SKL returns the student number as top-level id. Do not confuse classNo
+                // or a display name with an identity, or compare a phone login to an id.
                 const number = info.studentNo || info.studentNumber || info.xh;
-                if (expected && number && String(number).trim() !== expected) return 'mismatch';
+                const studentLogin = expected && /^\d{8}$/.test(expected);
+                const identity = number || (studentLogin ? info.id : null);
+                if (studentLogin && !identity) return 'invalid';
+                if (expected && identity && String(identity).trim() !== expected) return 'mismatch';
                 if (!number && !info.id && !info.userId && !info.userid && !info.username && !info.account) return 'invalid';
                 return value ? 'ok:token' : 'ok:cookie';
             });

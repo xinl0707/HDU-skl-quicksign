@@ -69,8 +69,16 @@ internal class MultiAccountActivity : ComponentActivity() {
         registry.edit().putStringSet("ids", ids - "").apply()
     }
 
+    private var clearingMain by mutableStateOf(false)
+
+    private fun discardUnusedProfiles() {
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) return
+        val keep = members.mapNotNull { CredentialStore(this, it.id).browserProfile() }.toSet()
+        AccountPage.cleanOldProfiles(keep)
+    }
+
     private fun prepare() {
-        if (editor != null || pages.isNotEmpty() || isFinishing || selected.isEmpty()) return
+        if (clearingMain || editor != null || pages.isNotEmpty() || isFinishing || selected.isEmpty()) return
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
             notice("当前系统不支持账号隔离，请更新 Android System WebView")
             return
@@ -81,9 +89,22 @@ internal class MultiAccountActivity : ComponentActivity() {
             notice("请补全所选学号，并移除重复账号")
             return
         }
+        val primary = CredentialStore(this)
+        if ("" in selected && primary.needsSessionReset()) {
+            clearingMain = true
+            val revision = primary.credentialRevision()
+            LoginSession.clearPrimary {
+                clearingMain = false
+                if (!isDestroyed && !isFinishing && primary.credentialRevision() == revision) {
+                    primary.setSessionReset(false)
+                    if (foreground) prepare()
+                }
+            }
+            return
+        }
         val opened = mutableListOf<AccountPage>()
         try {
-            AccountPage.cleanOldProfiles()
+            discardUnusedProfiles()
             chosen.forEach {
                 opened.add(AccountPage(this, it.id, it.label, it.user, CredentialStore(this, it.id)))
             }
@@ -114,7 +135,7 @@ internal class MultiAccountActivity : ComponentActivity() {
 
     private fun exitRound() {
         if (pending) return
-        sheet("结束本轮？", "将关闭这些账号的独立网页。已保存的账号和签到记录会保留。", primary = "结束本轮") {
+        sheet("结束本轮？", "本轮网页将关闭。下次会先检查各账号的登录状态，过期后再登录。", primary = "结束本轮") {
             if (!pending) resetRound()
         }
     }
@@ -331,17 +352,32 @@ internal class MultiAccountActivity : ComponentActivity() {
                         val store = CredentialStore(this@MultiAccountActivity, item.id)
                         if (store.username() != name || store.password() != secret) {
                             store.save(name, secret)
-                            if (item.id.isEmpty()) store.setSessionReset(true)
                         }
                         store.setAutoLogin(true)
                         updateIds(ids)
                     }.isSuccess
                 }
-                if (saved) refresh()
+                if (saved) {
+                    refresh()
+                    if (item.id.isNotEmpty() && item.user != name) discardUnusedProfiles()
+                }
                 saved
             }
         }, back = { editor = null }, done = { editor = null }, multi = true,
             initialUser = item.user, initialPassword = password)
+        if (item.user.isNotBlank()) {
+            GuideAction("重新登录此账号", false) {
+                sheet("清除当前登录状态？", "下次需要重新认证，已保存的学号和密码会保留。", primary = "确认") {
+                    val store = CredentialStore(this@MultiAccountActivity, item.id)
+                    if (item.id.isEmpty()) store.setSessionReset(true)
+                    else {
+                        store.forgetBrowserProfile()
+                        discardUnusedProfiles()
+                    }
+                    editor = null
+                }
+            }
+        }
     }
 
     @Composable private fun AccountCheck(checked: Boolean) {
@@ -392,17 +428,18 @@ internal class MultiAccountActivity : ComponentActivity() {
                 Text("编辑", Modifier.clip(shape).clickable(role = Role.Button) { editor = m }
                     .padding(horizontal = 12.dp, vertical = 14.dp), color = c.primary)
                 if (m.id.isNotEmpty()) Text("移除", Modifier.clip(shape).clickable(role = Role.Button) {
-                    sheet("移除 ${m.label}？", "将删除本机保存的该账号和密码。", primary = "移除", destructive = true) {
+                    sheet("移除 ${m.label}？", "将移除本机保存的该账号、密码和网页会话。", primary = "移除", destructive = true) {
                         CredentialStore(this@MultiAccountActivity, m.id).clear()
                         members = distinguishAccounts(members - m)
                         selected = selected - m.id
                         updateIds(members.map { it.id }.toSet())
+                        discardUnusedProfiles()
                     }
                 }.padding(horizontal = 12.dp, vertical = 14.dp), color = c.error)
             }
         } }
         GuideAction("＋ 添加账号", false) { editor = AccountMember(UUID.randomUUID().toString(), "") }
-        GuideAction("登录所选账号（${selected.size}）", true) {
+        GuideAction(if (clearingMain) "正在切换账号…" else "进入所选账号（${selected.size}）", true) {
             when {
                 selected.isEmpty() -> notice("请至少选择一个账号")
                 "" in selected && members.firstOrNull()?.user.isNullOrBlank() -> editor = AccountMember("", "")
@@ -412,7 +449,7 @@ internal class MultiAccountActivity : ComponentActivity() {
                 else -> prepare()
             }
         }
-        Text("仅限本人到课使用。各账号独立登录，遇到验证码时请打开对应网页。",
+        Text("主账号与首页共用登录状态。其他账号独立保存，过期后再登录。仅限本人到课使用。",
             color = c.onSurfaceVariantSummary, fontSize = 14.sp, lineHeight = 21.sp)
     }
 

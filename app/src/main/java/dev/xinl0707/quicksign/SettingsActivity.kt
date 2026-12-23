@@ -396,12 +396,12 @@ class SettingsActivity : ComponentActivity() {
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
                 .apply { topMargin = dp(6) })
         run {
-            accountBlock.addView(linkRow("重新登录", "清除本应用网页会话，保留已保存的账号和签到记录") {
+            accountBlock.addView(linkRow("重新登录", "清除主账号网页会话，保留已保存的账号和签到记录") {
                 if (accountDirty && (userInput.text.isBlank() || passInput.text.isEmpty())) {
                     snack("请先填写完整的学号和密码。")
                     return@linkRow
                 }
-                sheet("重新登录数字杭电？", "将清除本应用的网页会话，下次进入签到页时重新认证。已保存的账号和记录不受影响。",
+                sheet("重新登录数字杭电？", "将清除主账号的网页会话，下次进入签到页时重新认证。已保存的账号和记录不受影响。",
                     primary = "重新登录") {
 
                         credStore.setSessionReset(true)

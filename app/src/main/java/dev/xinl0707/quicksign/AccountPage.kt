@@ -10,9 +10,8 @@ import androidx.webkit.ProfileStore
 import androidx.webkit.WebViewCompat
 import org.json.JSONObject
 import org.json.JSONTokener
-import java.util.UUID
 
-/** A temporary browser profile is never assigned to another login, even after a crash. */
+/** The home screen and primary account share the default profile. Other accounts never do. */
 internal class AccountPage(
     private val host: MultiAccountActivity,
     val id: String,
@@ -20,15 +19,17 @@ internal class AccountPage(
     user: String, credentials: CredentialStore
 ) {
     companion object {
-        const val PREFIX = "qs_round_"
-        fun cleanOldProfiles() {
+        fun cleanOldProfiles(keep: Set<String>) {
             val store = ProfileStore.getInstance()
-            store.allProfileNames.filter { it.startsWith(PREFIX) }.forEach {
-                runCatching { store.deleteProfile(it) }
+            store.allProfileNames.filter {
+                (it.startsWith("qs_round_") || it.startsWith("qs_account_")) && it !in keep
+            }.forEach { name ->
+                // Chromium may still own a recently closed view. Retry on the next round.
+                runCatching { store.deleteProfile(name) }
             }
         }
     }
-    private val profile = PREFIX + UUID.randomUUID()
+    private val profile = credentials.browserProfile()
     val view = WebView(host)
     var status by mutableStateOf("正在连接学校…")
         private set
@@ -55,12 +56,17 @@ internal class AccountPage(
             loginError = false
             DebugLog.info("登录", "当前独立网页的用户信息已验证")
             status = "已登录，正在检查签到页"
-        }, isolatedUser = user)
+        }, isolatedUser = user, saveCookies = {
+            if (profile == null) LoginSession.flush()
+            else LoginSession.flush(WebViewCompat.getProfile(view).cookieManager)
+        })
 
     init {
         try {
-            WebViewCompat.setProfile(view, profile)
-            check(WebViewCompat.getProfile(view).name == profile)
+            if (profile != null) {
+                WebViewCompat.setProfile(view, profile)
+                check(WebViewCompat.getProfile(view).name == profile)
+            }
             view.settings.apply {
                 javaScriptEnabled = true
                 domStorageEnabled = true
@@ -76,6 +82,9 @@ internal class AccountPage(
                 }
             }
             view.webViewClient = object : WebViewClient() {
+                override fun shouldInterceptRequest(v: WebView, req: WebResourceRequest) =
+                    LoginSession.localCheckPage(req)
+
                 override fun onPageStarted(v: WebView, url: String?, icon: Bitmap?) {
                     if (closed) return
                     epoch++
@@ -88,7 +97,11 @@ internal class AccountPage(
                     documentReady = false
                     if (attempt == null) {
                         loginError = false
-                        status = if (LoginSession.isAuth(url)) "正在加载统一认证页…" else "正在加载学校网页…"
+                        status = when {
+                            url == LoginSession.CHECK_URL -> "正在检查已有登录…"
+                            LoginSession.isAuth(url) -> "正在加载统一认证页…"
+                            else -> "正在加载学校网页…"
+                        }
                         login.navigating(url)
                     }
                 }
@@ -110,7 +123,7 @@ internal class AccountPage(
                 }
             }
             resume()
-            view.loadUrl(SignInjector.HOME_URL)
+            login.open()
         } catch (e: Exception) {
             close()
             throw e
@@ -162,7 +175,7 @@ internal class AccountPage(
         login.reset()
         if (active) login.resume()
         view.stopLoading()
-        view.loadUrl(SignInjector.HOME_URL)
+        login.open()
     }
 
     fun tick() {
@@ -268,11 +281,11 @@ internal class AccountPage(
     }
 
     fun close() {
+        if (active) pause()
         closed = true
         finish(BatchOutcome.UNKNOWN, "已中断，请核对网页")
         login.navigating(null)
         (view.parent as? android.view.ViewGroup)?.removeView(view)
         view.destroy()
-        runCatching { ProfileStore.getInstance().deleteProfile(profile) }
     }
 }

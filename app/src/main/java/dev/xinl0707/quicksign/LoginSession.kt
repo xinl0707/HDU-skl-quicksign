@@ -4,6 +4,9 @@ import android.net.Uri
 import android.os.SystemClock
 import android.webkit.CookieManager
 import android.webkit.WebView
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebStorage
 import org.json.JSONObject
 import org.json.JSONTokener
 
@@ -15,9 +18,30 @@ internal class LoginSession(
     private val manual: () -> Unit,
     private val retry: (String) -> Unit,
     private val authenticated: () -> Unit,
-    private val isolatedUser: String? = null
+    private val isolatedUser: String? = null,
+    private val saveCookies: () -> Unit = { flush() }
 ) {
     companion object {
+        // Intercept locally before the SPA can redirect. Cookies and DOM storage never
+        // leave this profile, and only the normal userinfo request goes to the server.
+        const val CHECK_URL = "https://skl.hdu.edu.cn/.quicksign-session-check"
+        fun localCheckPage(request: WebResourceRequest): WebResourceResponse? {
+            if (!request.isForMainFrame || request.method != "GET" ||
+                request.url.toString() != CHECK_URL) return null
+            val html = """<!doctype html><meta name="viewport" content="width=device-width">
+                <p>正在检查上课啦登录状态，请返回签到面板查看进度。</p>"""
+            return WebResourceResponse("text/html", "UTF-8", 200, "OK",
+                mapOf("Cache-Control" to "no-store"), html.byteInputStream())
+        }
+
+        fun clearPrimary(done: () -> Unit) {
+            WebStorage.getInstance().deleteAllData()
+            CookieManager.getInstance().removeAllCookies {
+                flush()
+                done()
+            }
+        }
+
         private fun host(url: String?): String? {
             val uri = Uri.parse(url ?: "")
             if (uri.scheme != "https" || uri.port !in listOf(-1, 443) || uri.userInfo != null) return null
@@ -29,16 +53,18 @@ internal class LoginSession(
             else -> false
         }
         private val io = java.util.concurrent.Executors.newSingleThreadExecutor()
-        fun flush() {
-            val manager = CookieManager.getInstance()
+        fun flush(manager: CookieManager = CookieManager.getInstance()) {
             io.execute { runCatching { manager.flush() }.onFailure { DebugLog.warn("登录", "会话写入失败") } }
         }
     }
 
     private fun script(name: String) = view.context.assets.open(name).bufferedReader().use { it.readText() }
-    private val probe by lazy {
-        val source = script("session.js")
-        if (isolatedUser == null) source else source.replace("/*expectedUser*/ null", JSONObject.quote(isolatedUser))
+    private val source by lazy { script("session.js") }
+    private var probe = ""
+    fun open() {
+        val expected = isolatedUser ?: credentials.username()
+        probe = source.replace("/*expectedUser*/ null", expected?.let { JSONObject.quote(it) } ?: "null")
+        view.loadUrl(CHECK_URL)
     }
     private fun resetPending() = isolatedUser == null && credentials.needsSessionReset()
     private val form by lazy { script("login.js") }
@@ -88,7 +114,7 @@ internal class LoginSession(
 
     fun pause() {
         active = false
-        if (isolatedUser == null) flush()
+        saveCookies()
     }
 
     fun resume() {
@@ -97,7 +123,7 @@ internal class LoginSession(
         val changed = !currentCredentials()
         if (changed && (isAuth(view.url) || blocked || cycle.manualOnly || !verified && isSite(view.url)) && !resetPending()) {
             reset()
-            view.loadUrl(SignInjector.HOME_URL)
+            open()
         }
     }
 
@@ -144,7 +170,7 @@ internal class LoginSession(
             isAuth(url) && !cycle.manualOnly -> {
                 if (!currentCredentials()) {
                     reset()
-                    view.loadUrl(SignInjector.HOME_URL)
+                    open()
                     return
                 }
                 if (cycle.submitted) return handOff("已提交登录，请查看认证结果或手动完成验证。", true)
@@ -262,6 +288,12 @@ internal class LoginSession(
                 lastProbeAt = 0
                 val method = if (result == "ok:token") "携带会话令牌" else "仅使用同源 Cookie"
                 DebugLog.info("登录", "会话检查通过（$method），耗时 ${"%.2f".format(seconds)} 秒")
+                if (view.url == CHECK_URL) {
+                    nextCheck = now + 9000
+                    progress("已有登录有效，正在打开签到页…")
+                    view.loadUrl(SignInjector.HOME_URL)
+                    return
+                }
                 blankReloaded = false
                 nextCheck = now + 300000
                 val recovered = failures > 0
@@ -272,9 +304,14 @@ internal class LoginSession(
                 cycle.manualOnly = false
                 if (!verified || recovered) {
                     verified = true
-                    if (isolatedUser == null) flush()
+                    saveCookies()
                     authenticated()
                 }
+            }
+            result == "expired" && view.url == CHECK_URL -> {
+                // Some versions return a bare 401. Let the site obtain its own CAS URL.
+                nextCheck = now + 9000
+                view.loadUrl(SignInjector.HOME_URL)
             }
             result.startsWith("login:") && isAuth(result.substringAfter(':')) -> {
                 verified = false
