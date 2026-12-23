@@ -700,11 +700,11 @@ class MainActivity : ComponentActivity() {
         ))
 
         // WebView（默认隐藏，后台加载；登录/查看结果时显示）
-        webView = WebView(this)
+        webView = WebView(this).roundCorners()
         webView.visibility = View.GONE
-        root.addView(webView, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
-        ))
+        root.addView(webView, LinearLayout.LayoutParams(-1, 0, 1f).apply {
+            setMargins(dp(14), dp(4), dp(14), dp(10))
+        })
 
         // 状态栏（圆角卡片）：签到页未就绪时加载动画显示在键盘位置，这里只显示状态文字
         statusText = TextView(this).apply {
@@ -791,36 +791,10 @@ class MainActivity : ComponentActivity() {
             isClickable = true
             setBackgroundColor(0x73000000)
         }
-        bigCard = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            background = roundedBg(CARD, 30)
-            setPadding(dp(24), dp(28), dp(24), dp(26))
-        }
-        bigCodeText = TextView(this).apply {
-            text = "0000"
-            textSize = 68f
-            setAutoSizeTextTypeUniformWithConfiguration(26, 68, 2, TypedValue.COMPLEX_UNIT_SP)
-            maxLines = 1
-            setTextColor(ACCENT)
-            gravity = Gravity.CENTER
-            letterSpacing = .09f
-            setTypeface(android.graphics.Typeface.DEFAULT_BOLD)
-        }
-        bigCard.addView(bigCodeText, LinearLayout.LayoutParams(-1, dp(92)))
-        val submitPulse = ProgressBar(this, null, android.R.attr.progressBarStyleSmall).apply {
-            indeterminateTintList = android.content.res.ColorStateList.valueOf(ACCENT)
-        }
-        bigCard.addView(submitPulse, LinearLayout.LayoutParams(dp(24), dp(24)))
-        submitHint = TextView(this).apply {
-            text = "正在填写签到码"
-            textSize = 16f
-            setTextColor(TEXT)
-            gravity = Gravity.CENTER
-            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
-            setPadding(0, dp(12), 0, 0)
-        }
-        bigCard.addView(submitHint, LinearLayout.LayoutParams(-1, -2))
+        val submissionCard = SubmissionCard(this)
+        bigCard = submissionCard
+        bigCodeText = submissionCard.digits
+        submitHint = submissionCard.hint
         bigOverlay.addView(bigCard, FrameLayout.LayoutParams(
             minOf(resources.displayMetrics.widthPixels - dp(48), dp(348)), -2, Gravity.CENTER))
         // 浮层加入最外层 FrameLayout（在主内容之上，全屏覆盖）
@@ -1204,91 +1178,42 @@ class MainActivity : ComponentActivity() {
     private fun buildSplashLayer() {
         val palette = ThemePalette.palette(themeStyle(), isNight)
         splashLayer = FrameLayout(this)
-        // 背景：主题强调色 → 近黑对角渐变（无论浅色/深色主题，开屏都是深色系，白色元素始终清晰）
-        val bg = GradientDrawable(
-            GradientDrawable.Orientation.TL_BR,
-            intArrayOf(palette.accent, 0xFF101419.toInt())
-        )
-        splashLayer.background = bg
-        // 两处柔和光斑（左上 / 右下），增加画面层次
-        fun glowSpot(size: Int, color: Int, x: Int, y: Int) {
-            val spot = View(this)
-            spot.background = GradientDrawable(GradientDrawable.Orientation.TL_BR, intArrayOf(color, color)).apply {
-                shape = GradientDrawable.OVAL
-                setSize(size, size)
-            }
-            splashLayer.addView(spot, FrameLayout.LayoutParams(size, size).apply {
-                gravity = Gravity.TOP or Gravity.START
-                leftMargin = x
-                topMargin = y
-            })
-        }
-        glowSpot(dp(180), Color.argb(28, 255, 255, 255), -dp(60), -dp(50))
-        glowSpot(dp(160), Color.argb(20, 255, 255, 255), dp(240), dp(560))
-
+        splashLayer.background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+            intArrayOf(palette.bg, palette.accentSoft, palette.bg))
         val center = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
         }
-        // 图标（单独弹入）
-        val iconWrap = FrameLayout(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(112), dp(112))
-        }
         splashIcon = ImageView(this).apply {
-            setImageResource(R.drawable.ic_launcher)
-            alpha = 0f
-            scaleX = 0.25f
-            scaleY = 0.25f
+            setImageResource(launcherIcon(lastAppliedStyle))
+            scaleX = .9f
+            scaleY = .9f
+            alpha = .65f
         }
-        iconWrap.addView(splashIcon, FrameLayout.LayoutParams(dp(88), dp(88), Gravity.CENTER))
-        center.addView(iconWrap, LinearLayout.LayoutParams(dp(112), dp(112)))
-
-        // 四位码槽（4 条横线，逐个点亮 = 输入签到码的仪式感；点亮后整体平移到主页四位横线完成衔接）
-        splashSlotRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_HORIZONTAL
-        }
-        val slotColors = intArrayOf(
-            0xFFFFFFFF.toInt(), 0xFFFFE082.toInt(), 0xFFB3E5FC.toInt(), 0xFFC5E1A5.toInt()
-        )
-        splashSlots = (0 until 4).map { i ->
-            View(this).apply {
-                background = GradientDrawable(GradientDrawable.Orientation.TL_BR,
-                    intArrayOf(slotColors[i], slotColors[i])).apply {
-                    shape = GradientDrawable.RECTANGLE
-                    cornerRadius = dp(3).toFloat()
-                }
-                alpha = 0f
-                scaleX = 0f
-            }
-        }
-        splashSlots.forEach { s ->
-            splashSlotRow.addView(s, LinearLayout.LayoutParams(dp(26), dp(6)).apply {
-                marginStart = dp(7)
-                marginEnd = dp(7)
-                topMargin = dp(24)
-            })
-        }
-        center.addView(splashSlotRow, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
-        ))
-
+        center.addView(splashIcon, LinearLayout.LayoutParams(dp(84), dp(84)))
         splashTitle = TextView(this).apply {
-            text = "上课啦"
-            textSize = 30f
-            setTextColor(0xFFFFFFFF.toInt())
+            text = getString(R.string.app_name)
+            textSize = 28f
+            letterSpacing = .08f
+            setTextColor(palette.text)
             setTypeface(android.graphics.Typeface.DEFAULT_BOLD)
             gravity = Gravity.CENTER
             alpha = 0f
-            translationY = dp(10).toFloat()
         }
-        center.addView(splashTitle, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply { topMargin = dp(26) })
-
-        splashLayer.addView(center, FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER
-        ))
+        center.addView(splashTitle, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(17) })
+        splashSlotRow = LinearLayout(this).apply { gravity = Gravity.CENTER }
+        splashSlots = List(4) {
+            View(this).apply {
+                background = roundedBg(palette.accent, 4)
+                alpha = 0f
+                splashSlotRow.addView(this, LinearLayout.LayoutParams(dp(15), dp(4)).apply {
+                    marginStart = dp(3)
+                    marginEnd = dp(3)
+                })
+            }
+        }
+        center.addView(splashSlotRow, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(20) })
+        splashLayer.addView(center, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
 
         splashLayer.doOnPreDraw {
             if (guideOverlay != null || !ValueAnimator.areAnimatorsEnabled()) {
@@ -1304,20 +1229,20 @@ class MainActivity : ComponentActivity() {
         fun phase(t: Float, start: Float, span: Float) =
             easeOut.getInterpolation(((t - start) / span).coerceIn(0f, 1f))
         splashAnimSet = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = 740
+            duration = 680
             interpolator = android.view.animation.LinearInterpolator()
             addUpdateListener {
                 val t = it.animatedFraction
                 val icon = phase(t, 0f, .56f)
-                splashIcon.alpha = icon
-                splashIcon.scaleX = .72f + .28f * icon
+                splashIcon.alpha = .65f + .35f * icon
+                splashIcon.scaleX = .90f + .10f * icon
                 splashIcon.scaleY = splashIcon.scaleX
                 for (i in splashSlots.indices) {
-                    val f = phase(t, .14f + i * .085f, .36f)
+                    val f = phase(t, .30f + i * .085f, .32f)
                     splashSlots[i].alpha = f
-                    splashSlots[i].scaleX = f
+                    splashSlots[i].scaleX = .45f + .55f * f
                 }
-                val title = phase(t, .22f, .52f)
+                val title = phase(t, .09f, .55f)
                 splashTitle.alpha = title
                 splashTitle.translationY = (1 - title) * distance
                 if (t >= 1f) splashLayer.post { if (!isDestroyed) dismissSplash() }
@@ -1531,7 +1456,7 @@ class MainActivity : ComponentActivity() {
         old.clearFormData()
         parent.removeView(old)
         old.destroy()
-        webView = WebView(this).apply { visibility = visible }
+        webView = WebView(this).roundCorners().apply { visibility = visible }
         parent.addView(webView, index, params)
         setupWebView()
         LoginSession.clearPrimary {

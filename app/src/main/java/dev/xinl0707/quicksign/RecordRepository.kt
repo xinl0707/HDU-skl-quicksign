@@ -49,7 +49,7 @@ internal class RecordRepository(context: Context) {
     suspend fun listAfterDeleting(id: Long?) = withContext(dispatcher) {
         SignRecordStore(app).use { store ->
             if (id != null) store.deleteRecord(id)
-            store.summaries()
+            groupRecords(store.summaries())
         }
     }
 }

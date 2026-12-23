@@ -10,6 +10,14 @@ retention = re.search(r'"(SELECT id FROM records ORDER BY [^"]+)"', source)[1]
 
 
 class Records(unittest.TestCase):
+    def test_v2_migration_keeps_old_records(self):
+        db = sqlite3.connect(':memory:')
+        db.execute("CREATE TABLE records(id INTEGER PRIMARY KEY, note TEXT)")
+        db.execute("INSERT INTO records(note) VALUES('old')")
+        db.execute(re.search(r'"(ALTER TABLE records ADD COLUMN batch_id [^"]+)"', source)[1])
+        self.assertEqual(db.execute("SELECT note,batch_id FROM records").fetchall(), [('old', '')])
+        db.close()
+
     def test_late_confirmation_updates_one_unknown(self):
         db = sqlite3.connect(':memory:')
         db.execute(schema)

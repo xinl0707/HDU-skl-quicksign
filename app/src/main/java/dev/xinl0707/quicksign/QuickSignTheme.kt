@@ -20,7 +20,7 @@ internal fun Context.themeStyle() = getSharedPreferences("settings", Context.MOD
     .getString(ThemePalette.KEY_STYLE, ThemePalette.STYLE_DEFAULT) ?: ThemePalette.STYLE_DEFAULT
 
 internal val ThemePalette.Palette.onAccent: Int
-    get() = if (android.graphics.Color.luminance(accent) > 0.179f)
+    get() = if (android.graphics.Color.luminance(bg) < .5f && android.graphics.Color.luminance(accent) > .179f)
         android.graphics.Color.BLACK else android.graphics.Color.WHITE
 
 @Composable

@@ -587,13 +587,16 @@ class SettingsActivity : ComponentActivity() {
                     LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
                 ))
                 card.setOnClickListener {
+                    if (s == cur) return@setOnClickListener
                     vibrate()
+                    if (runCatching { changeLauncherStyle(s) }.isFailure) {
+                        snack("桌面图标切换失败，请稍后重试")
+                        return@setOnClickListener
+                    }
                     getSharedPreferences("settings", MODE_PRIVATE).edit()
                         .putString(ThemePalette.KEY_STYLE, s).apply()
-                    DebugLog.info("设置", "切换主题风格为「${ThemePalette.styleLabel(s)}」（返回主界面后生效）")
-                    snack("已切换「${ThemePalette.styleLabel(s)}」，返回主界面后生效")
-                    buildStyleGrid()
-                    gridContainer.arrive()
+                    DebugLog.info("设置", "切换主题风格为「${ThemePalette.styleLabel(s)}」")
+                    recreate()
                 }
                 val row = gridRows.last()
                 val lp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
@@ -610,7 +613,7 @@ class SettingsActivity : ComponentActivity() {
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dp(4) })
         buildStyleGrid()
-        styleBlock.addView(label("深色模式随系统自动切换", 11f, SUB), LinearLayout.LayoutParams(
+        styleBlock.addView(label("深色模式随系统切换，桌面图标可能稍后刷新", 11f, SUB), LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dp(6) })
         styleBlock.addView(switchRow("隐藏首页底部状态显示", null, credStore.hideStatusBar()) { c ->

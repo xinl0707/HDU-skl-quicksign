@@ -9,6 +9,12 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.clickable
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.draw.clip
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -42,7 +48,7 @@ class SignRecordsActivity : ComponentActivity() {
 
     @Composable
     private fun RecordsScreen(open: (Long) -> Unit) {
-        var records by remember { mutableStateOf<List<RecordSummary>?>(null) }
+        var records by remember { mutableStateOf<List<RecordGroup>?>(null) }
         var deleting by remember { mutableStateOf<Long?>(null) }
         var error by remember { mutableStateOf<String?>(null) }
         var refresh by remember { mutableIntStateOf(0) }
@@ -64,10 +70,11 @@ class SignRecordsActivity : ComponentActivity() {
             .padding(horizontal = 16.dp)) {
             Row(Modifier.fillMaxWidth().padding(vertical = 16.dp),
                 verticalAlignment = Alignment.CenterVertically) {
-                TextButton(text = "返回", onClick = { finish() })
-                Text("签到记录", Modifier.weight(1f).padding(start = 12.dp),
-                    color = colors.onBackground, fontSize = 23.sp, fontWeight = FontWeight.Bold)
-                records?.let { Text("共 ${it.size} 条", color = colors.onSurfaceVariantSummary) }
+                Text("签到记录", color = colors.onBackground, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                Text(records?.let { "共 ${it.size} 次" }.orEmpty(), Modifier.weight(1f).padding(start = 10.dp),
+                    color = colors.onSurfaceVariantSummary, fontSize = 14.sp)
+                Text("返回", Modifier.clip(RoundedCornerShape(16.dp)).background(colors.primary.copy(alpha = .09f))
+                    .clickable { finish() }.padding(horizontal = 18.dp, vertical = 12.dp), color = colors.primary)
             }
             val list = records
             val message = error
@@ -80,15 +87,23 @@ class SignRecordsActivity : ComponentActivity() {
                 }
                 else -> LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp),
                     contentPadding = PaddingValues(bottom = 20.dp)) {
-                    items(list, key = { it.id }) { record ->
-                        Box(Modifier.animateItem()) { RecordCard(record, { open(record.id) }) {
-                            if (deleting == null) sheet("删除这条签到记录？",
-                                "${record.title} · ${resultTime.format(Instant.ofEpochMilli(record.tsResult))}\n删除后无法恢复。",
-                                primary = "删除记录", destructive = true) {
-                                deleting = record.id
-                                refresh++
+                    list.groupBy { day.format(Instant.ofEpochMilli(it.time)) }.forEach { (date, groups) ->
+                        item(key = date) {
+                            Text(date, Modifier.padding(start = 4.dp, top = 8.dp, bottom = 3.dp),
+                                fontSize = 14.sp, fontWeight = FontWeight.Bold, color = colors.onSurfaceVariantSummary)
+                        }
+                        items(groups, key = { it.id }) { group ->
+                            Box(Modifier.animateItem()) {
+                                RecordCard(group, open) { row ->
+                                    if (deleting == null) sheet("删除这条签到记录？",
+                                        "${group.course} · ${row.source}\n删除后无法恢复，其他账号的记录会保留。",
+                                        primary = "删除记录", destructive = true) {
+                                        deleting = row.id
+                                        refresh++
+                                    }
+                                }
                             }
-                        } }
+                        }
                     }
                 }
             }
@@ -100,49 +115,74 @@ class SignRecordsActivity : ComponentActivity() {
 private fun formatter(pattern: String) =
     DateTimeFormatter.ofPattern(pattern, Locale.CHINA).withZone(ZoneId.systemDefault())
 
-private val startTime = formatter("MM月dd日 HH:mm")
-private val endTime = formatter("HH:mm")
-private val resultTime = formatter("MM月dd日 HH:mm:ss")
-private val RecordSummary.title get() = courseName.ifEmpty { "课程名未知" }
+private val day = formatter("yyyy 年 M 月 d 日   EEEE")
+private val clock = formatter("HH:mm")
+private val RecordSummary.source get() = when {
+    account.isNotEmpty() -> account.removePrefix("多账号 · ")
+    method == SignRecord.METHOD_VOICE -> "语音签到"
+    else -> "键盘签到"
+}
+private val RecordSummary.result get() = when (status) {
+    SignRecord.STATUS_SUCCESS -> "已成功"
+    SignRecord.STATUS_REJECTED -> "签到失败"
+    SignRecord.STATUS_INVALID -> "待核对"
+    else -> "输入失败"
+}
 
 @Composable
-private fun RecordCard(record: RecordSummary, open: () -> Unit, delete: () -> Unit) {
+private fun RecordCard(group: RecordGroup, open: (Long) -> Unit, delete: (RecordSummary) -> Unit) {
     val colors = MiuixTheme.colorScheme
-    val success = record.status == SignRecord.STATUS_SUCCESS
-    val status = when (record.status) {
-        SignRecord.STATUS_SUCCESS -> "签到成功"
-        SignRecord.STATUS_REJECTED -> "签到失败"
-        SignRecord.STATUS_INVALID -> "未收到确认"
-        else -> "输入失败"
+    val rows = group.rows
+    val first = rows.first()
+    var expanded by rememberSaveable(group.id) { mutableStateOf(false) }
+    val angle by animateFloatAsState(if (expanded) 90f else 0f, label = "展开记录")
+    val summary = when {
+        rows.size == 1 -> first.result
+        group.successes == rows.size -> "全部成功"
+        group.unknown > 0 -> "${group.unknown} 人待核对"
+        group.successes == 0 -> "全部失败"
+        else -> "${group.successes}/${rows.size} 成功"
     }
-    val method = if (record.account.isNotEmpty()) record.account.removePrefix("多账号 · ") else if (record.method == SignRecord.METHOD_VOICE) "语音签到" else "键盘签到"
-    val courseTime = if (record.courseStart > 0 && record.courseEnd > 0)
-        "${startTime.format(Instant.ofEpochMilli(record.courseStart))} - ${endTime.format(Instant.ofEpochMilli(record.courseEnd))}"
-    else "未知"
     val tint = when {
-        success -> colors.primary
-        record.status == SignRecord.STATUS_INVALID -> colors.onSurfaceVariantSummary
+        group.successes == rows.size -> colors.primary
+        group.unknown > 0 -> colors.onSurfaceVariantSummary
         else -> colors.error
     }
-    Card(modifier = Modifier.fillMaxWidth(), insideMargin = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
-        onClick = open, showIndication = true) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Text(record.title, Modifier.weight(1f).padding(end = 8.dp), fontSize = 17.sp,
-                fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(status, Modifier.background(tint.copy(alpha = .10f), RoundedCornerShape(9.dp))
-                .padding(horizontal = 8.dp, vertical = 3.dp), color = tint, fontSize = 13.sp,
-                fontWeight = FontWeight.Bold)
-        }
-        if (courseTime != "未知") Text(courseTime, color = colors.onSurfaceVariantSummary, fontSize = 13.sp)
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) {
-                Text(method, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(resultTime.format(Instant.ofEpochMilli(record.tsResult)),
-                    color = colors.onSurfaceVariantSummary, fontSize = 13.sp)
+    val source = if (rows.size == 1) first.source else "${rows.size} 人签到"
+    Card(Modifier.fillMaxWidth(), insideMargin = PaddingValues(0.dp)) {
+        Row(Modifier.fillMaxWidth().clickable { expanded = !expanded }
+            .padding(horizontal = 14.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f).padding(end = 8.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                Text(group.course, fontSize = 17.sp, fontWeight = FontWeight.Bold, color = colors.onSurfaceContainer,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text("${clock.format(Instant.ofEpochMilli(group.time))}  ·  $source", fontSize = 13.sp,
+                    color = colors.onSurfaceVariantSummary, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
-            Text(record.code.ifEmpty { "—" }, color = colors.primary, fontSize = 19.sp,
-                fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
-            TextButton(text = "删除", onClick = delete)
+            Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(first.code.ifEmpty { "—" }, fontSize = 19.sp, letterSpacing = 1.sp,
+                    fontWeight = FontWeight.Bold, color = colors.onSurfaceContainer)
+                Text(summary, color = tint, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+            }
+            Text("›", Modifier.padding(start = 10.dp).rotate(angle), fontSize = 22.sp, color = colors.onSurfaceVariantSummary)
+        }
+        AnimatedVisibility(expanded) {
+            Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp)) {
+                if (first.courseStart > 0 && first.courseEnd > 0) {
+                    Text("上课时间  ${clock.format(Instant.ofEpochMilli(first.courseStart))} – ${clock.format(Instant.ofEpochMilli(first.courseEnd))}",
+                        Modifier.padding(bottom = 10.dp), fontSize = 13.sp, color = colors.onSurfaceVariantSummary)
+                }
+                rows.sortedByDescending { it.source.startsWith("主") }.forEach { row ->
+                    Box(Modifier.fillMaxWidth().height(1.dp).background(colors.onSurfaceVariantSummary.copy(alpha = .12f)))
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f).clickable { open(row.id) }.padding(vertical = 11.dp)) {
+                            Text(row.source, fontSize = 15.sp, fontWeight = FontWeight.Bold, color = colors.onSurfaceContainer)
+                            Text("${row.result}   ·   查看详情 ›", fontSize = 13.sp, color = colors.primary)
+                        }
+                        Text("删除", Modifier.clickable { delete(row) }.padding(horizontal = 9.dp, vertical = 15.dp),
+                            color = colors.error, fontSize = 14.sp)
+                    }
+                }
+            }
         }
     }
 }

@@ -29,11 +29,10 @@ internal class AccountPage(
         }
     }
     val id get() = member.id
-    val label get() = member.label
     private val recovery = LoginRecovery()
     private var locating = false
     private val profile = credentials.browserProfile()
-    val view = WebView(host)
+    val view = WebView(host).roundCorners()
     var status by mutableStateOf("正在连接学校…")
         private set
     var ready by mutableStateOf(false)
@@ -277,14 +276,14 @@ internal class AccountPage(
         }
     }
 
-    fun submit(code: String) {
+    fun submit(code: String, batchId: String, submittedAt: Long) {
         check(attempt == null)
         ready = false
         epoch++
         checking = false
         status = "正在填写签到码"
-        attempt = SignAttempt(code, SignRecord.METHOD_MANUAL, System.currentTimeMillis(),
-            SystemClock.elapsedRealtime(), note = "多账号 · ${member.recordLabel}")
+        attempt = SignAttempt(code, SignRecord.METHOD_MANUAL, submittedAt,
+            SystemClock.elapsedRealtime(), note = "多账号 · ${member.recordLabel}", batchId = batchId)
         runCatching { view.evaluateJavascript(SignInjector.jsFillCode(code), null) }
             .onFailure { finish(BatchOutcome.INCOMPLETE, "未能填写，请查看网页") }
     }

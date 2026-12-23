@@ -15,7 +15,7 @@ import androidx.core.database.sqlite.transaction
  * - 截图：filesDir/signshots/rec_<id>.jpg（JPEG 质量 82，长边 ≤ 1080px）
  * - 上限：SignRecord.STATUS_MAX 条，超出清理最旧记录并连带删除其截图
  */
-class SignRecordStore(context: Context) : SQLiteOpenHelper(context, "sign_records.db", null, 2) {
+class SignRecordStore(context: Context) : SQLiteOpenHelper(context, "sign_records.db", null, 3) {
 
     private val appContext = context.applicationContext
 
@@ -37,7 +37,8 @@ class SignRecordStore(context: Context) : SQLiteOpenHelper(context, "sign_record
                 shot_path TEXT DEFAULT '',
                 app_version TEXT DEFAULT '',
                 note TEXT DEFAULT '',
-                asr_text TEXT DEFAULT ''
+                asr_text TEXT DEFAULT '',
+                batch_id TEXT NOT NULL DEFAULT ''
             )"""
         )
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_ts_submit ON records(ts_submit DESC)")
@@ -50,6 +51,7 @@ class SignRecordStore(context: Context) : SQLiteOpenHelper(context, "sign_record
                 db.execSQL("ALTER TABLE records ADD COLUMN asr_text TEXT DEFAULT ''")
             } catch (e: Exception) {}
         }
+        if (oldVersion < 3) db.execSQL("ALTER TABLE records ADD COLUMN batch_id TEXT NOT NULL DEFAULT ''")
     }
 
     /** 写入一条记录，返回自增 id（截图文件命名依赖） */
@@ -70,6 +72,7 @@ class SignRecordStore(context: Context) : SQLiteOpenHelper(context, "sign_record
             put("app_version", rec.appVersion)
             put("note", rec.note)
             put("asr_text", rec.asrText)
+            put("batch_id", rec.batchId)
         }
         val expired = mutableListOf<Long>()
         val id = writableDatabase.transaction {
@@ -105,7 +108,7 @@ class SignRecordStore(context: Context) : SQLiteOpenHelper(context, "sign_record
         val columns = arrayOf(
             "id", "status", "course_name", "course_start", "course_end",
             "code", "method", "ts_result", "stats_text",
-            "CASE WHEN note LIKE '多账号 · %' THEN note ELSE '' END AS account"
+            "CASE WHEN note LIKE '多账号 · %' THEN note ELSE '' END AS account", "ts_submit", "batch_id"
         )
         return readableDatabase.query(
             "records", columns, null, null, null, null,
@@ -117,7 +120,8 @@ class SignRecordStore(context: Context) : SQLiteOpenHelper(context, "sign_record
                         id = c.getLong(0), status = c.getInt(1), courseName = c.getString(2),
                         courseStart = c.getLong(3), courseEnd = c.getLong(4),
                         code = c.getString(5), method = c.getString(6),
-                        tsResult = c.getLong(7), statsText = c.getString(8), account = c.getString(9)
+                        tsResult = c.getLong(7), statsText = c.getString(8), account = c.getString(9),
+                        tsSubmit = c.getLong(10), batchId = c.getString(11)
                     ))
                 }
             }
@@ -159,6 +163,7 @@ class SignRecordStore(context: Context) : SQLiteOpenHelper(context, "sign_record
         ratioText = c.getString(c.getColumnIndexOrThrow("ratio_text")),
         shotPath = c.getString(c.getColumnIndexOrThrow("shot_path")),
         appVersion = c.getString(c.getColumnIndexOrThrow("app_version")),
+        batchId = c.getString(c.getColumnIndexOrThrow("batch_id")),
         note = c.getString(c.getColumnIndexOrThrow("note")),
         asrText = try { c.getString(c.getColumnIndexOrThrow("asr_text")) } catch (e: Exception) { "" }
     )

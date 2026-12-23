@@ -115,7 +115,8 @@ internal fun ComponentActivity.sheet(
     })
     fun control(label: String, filled: Boolean, click: () -> Unit): TextView {
         val tint = if (destructive) p.danger else p.accent
-        val ink = if (!filled) p.text else if (Color.luminance(tint) > .179f) Color.BLACK else Color.WHITE
+        val ink = if (!filled) p.text else if (!destructive) p.onAccent
+            else if (systemNightMode() && Color.luminance(tint) > .179f) Color.BLACK else Color.WHITE
         return line(label, 16f, ink).apply {
             gravity = Gravity.CENTER
             minHeight = px(50)

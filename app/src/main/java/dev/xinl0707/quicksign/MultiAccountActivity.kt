@@ -177,7 +177,9 @@ internal class MultiAccountActivity : ComponentActivity() {
         }
         submitted = true
         confirming = true
-        participants.forEach { it.submit(code) }
+        val batchId = UUID.randomUUID().toString()
+        val submittedAt = System.currentTimeMillis()
+        participants.forEach { it.submit(code, batchId, submittedAt) }
     }
 
     override fun onResume() {
@@ -198,7 +200,6 @@ internal class MultiAccountActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
         setContent {
             QuickSignTheme {
                 LaunchedEffect(Unit) { refresh() }
@@ -226,7 +227,10 @@ internal class MultiAccountActivity : ComponentActivity() {
                         else -> exitRound()
                     }
                 }
-                Content()
+                Box(Modifier.fillMaxSize()) {
+                    Content()
+                    SubmissionOverlay()
+                }
                 if (editor == null && pages.isEmpty()) WarmAccountInput()
             }
         }
@@ -250,9 +254,10 @@ internal class MultiAccountActivity : ComponentActivity() {
         Column(Modifier.fillMaxSize().background(c.background).safeDrawingPadding().imePadding()) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically) {
-                Crossfade(shown?.label ?: panel.title, modifier = Modifier.weight(1f),
-                    animationSpec = tween(190), label = "账号页标题") { title ->
-                    Text(title, color = c.onBackground, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                Crossfade(shown?.member to panel.title, modifier = Modifier.weight(1f).padding(end = 8.dp),
+                    animationSpec = tween(190), label = "账号页标题") { (member, title) ->
+                    if (member != null) Column { Identity(member) }
+                    else Text(title, color = c.onBackground, maxLines = 1, overflow = TextOverflow.Ellipsis,
                         fontWeight = FontWeight.Bold, fontSize = 23.sp)
                 }
                 androidx.compose.animation.AnimatedVisibility(!panel.loading && panel.item == null && !panel.inRound && shown == null,
@@ -272,12 +277,13 @@ internal class MultiAccountActivity : ComponentActivity() {
             }
             shown?.let { page ->
                 Text(page.displayStatus, Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 6.dp),
-                    color = c.onSurfaceVariantSummary, fontSize = 14.sp)
+                    color = c.onSurfaceVariantSummary, fontSize = 14.sp, maxLines = 1,
+                    overflow = TextOverflow.Ellipsis)
             }
             Box(Modifier.fillMaxSize()) {
                 // Keep each profile attached at full size. Only one native child can draw or take focus.
                 if (pages.isNotEmpty()) key(pages) {
-                    AndroidView(modifier = Modifier.fillMaxSize(), factory = { context ->
+                    AndroidView(modifier = Modifier.fillMaxSize().padding(start = 14.dp, end = 14.dp, top = 4.dp, bottom = 10.dp), factory = { context ->
                         FrameLayout(context).apply {
                             pages.forEach { page ->
                                 page.view.visibility = android.view.View.INVISIBLE
@@ -326,24 +332,28 @@ internal class MultiAccountActivity : ComponentActivity() {
                         }
                     }
                 }
-                androidx.compose.animation.AnimatedVisibility(
-                    visible = shown == null && confirming && pending,
-                    modifier = Modifier.fillMaxSize().zIndex(3f),
-                    enter = androidx.compose.animation.fadeIn() + androidx.compose.animation.scaleIn(initialScale = .95f),
-                    exit = androidx.compose.animation.fadeOut()
-                ) {
-                    Box(Modifier.fillMaxSize().zIndex(3f).background(androidx.compose.ui.graphics.Color.Black.copy(alpha = .42f))
-                        .clickable { confirming = false }, contentAlignment = Alignment.Center) {
-                        Column(Modifier.background(c.surfaceContainer, RoundedCornerShape(26.dp)).padding(32.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Text(code, color = c.primary, fontSize = 44.sp, fontWeight = FontWeight.Bold, letterSpacing = 5.sp)
-                            Text(targets.joinToString("、") { it.label }, color = c.onSurfaceContainer, fontSize = 14.sp)
-                            Text("正在确认 · ${targets.count { it.finished }} / ${targets.size}", color = c.onSurfaceContainer)
-                            Text("点按查看进度", color = c.onSurfaceVariantSummary, fontSize = 13.sp)
-                        }
-                    }
-                }
+            }
+        }
+    }
+
+    @Composable private fun SubmissionOverlay() {
+        androidx.compose.animation.AnimatedVisibility(
+            visible = shown == null && confirming && pending,
+            modifier = Modifier.fillMaxSize().zIndex(3f),
+            enter = fadeIn(tween(190)), exit = fadeOut(tween(180))
+        ) {
+            Box(Modifier.fillMaxSize().background(androidx.compose.ui.graphics.Color(0x73000000))
+                .clickable(interactionSource = null, indication = null) { confirming = false }
+                .safeDrawingPadding().padding(horizontal = 24.dp), contentAlignment = Alignment.Center) {
+                AndroidView(
+                    modifier = Modifier.widthIn(max = 348.dp).fillMaxWidth().animateEnterExit(
+                        enter = scaleIn(tween(260), initialScale = .86f) + slideInVertically(tween(260)) { it / 7 },
+                        exit = scaleOut(tween(165), targetScale = .94f)),
+                    factory = {
+                        SubmissionCard(this@MultiAccountActivity).apply { hint.text = "正在向学校提交…" }
+                    },
+                    update = { it.digits.text = code }
+                )
             }
         }
     }
@@ -423,7 +433,8 @@ internal class MultiAccountActivity : ComponentActivity() {
             Text(member.title, color = c.onSurfaceContainer, fontSize = 16.sp, fontWeight = FontWeight.Bold,
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
-        if (member.name.isNotBlank()) Text(member.user, color = c.onSurfaceVariantSummary, fontSize = 14.sp)
+        if (member.name.isNotBlank()) Text(member.user, color = c.onSurfaceVariantSummary, fontSize = 14.sp,
+            maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 
     @Composable private fun Selection() {
@@ -492,6 +503,7 @@ internal class MultiAccountActivity : ComponentActivity() {
         val unknown = pages.count { it.outcome == BatchOutcome.UNKNOWN }
         val summary = "成功 $successes    失败 $failures    待核对 $unknown"
         val title = when {
+            confirming && pending -> "为 ${chosen.size} 个账号输入签到码"
             pending -> "学校确认中  ${chosen.count { it.finished }} / ${chosen.size}"
             done && successes == pages.size -> "全部签到成功"
             done && unknown > 0 -> "还有 $unknown 个账号待核对"
@@ -506,9 +518,9 @@ internal class MultiAccountActivity : ComponentActivity() {
             androidx.compose.animation.AnimatedContent(title, label = "签到进度") {
                 Text(it, color = c.primary, fontSize = 21.sp, fontWeight = FontWeight.Bold)
             }
-            if (!ready || submitted) Text(if (submitted) summary else "打开网页完成验证，或取消勾选暂不参与的账号。",
+            if (!confirming && (!ready || submitted)) Text(if (submitted) summary else "打开网页完成验证，或取消勾选暂不参与的账号。",
                 color = c.onSurfaceVariantSummary, fontSize = 14.sp, lineHeight = 20.sp)
-            if (submitted && pages.any { it.id !in targetIds && !it.finished })
+            if (!confirming && submitted && pages.any { it.id !in targetIds && !it.finished })
                 Text("未提交的账号保留登录状态", color = c.onSurfaceVariantSummary)
         }
         if (done && unknown > 0) Text("待核对账号不会重试。请查看学校网页，本页会继续核对迟到的结果。",
@@ -538,7 +550,7 @@ internal class MultiAccountActivity : ComponentActivity() {
                                 p.ready || p.outcome == BatchOutcome.SUCCESS -> c.primary
                                 else -> c.onSurfaceVariantSummary
                             }
-                            Text(p.displayStatus, Modifier.animateContentSize(),
+                            Text(p.displayStatus, maxLines = 1, overflow = TextOverflow.Ellipsis,
                                 color = tint, fontSize = 13.sp, lineHeight = 18.sp)
                         }
                     }

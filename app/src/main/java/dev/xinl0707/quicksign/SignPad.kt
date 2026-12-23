@@ -134,3 +134,42 @@ internal class SignPad(private val host: Activity, onKey: (String) -> Unit) {
     }
 
 }
+
+/** Both sign-in flows use the same code size, spinner and status line. */
+internal class SubmissionCard(host: Activity) : LinearLayout(host) {
+    val digits: TextView
+    val hint: TextView
+
+    init {
+        fun dp(value: Int) = host.padPx(value)
+        val palette = ThemePalette.palette(host.themeStyle(), host.systemNightMode())
+        orientation = VERTICAL
+        gravity = Gravity.CENTER
+        background = host.padShape(palette.card, 30)
+        setPadding(dp(24), dp(28), dp(24), dp(26))
+        digits = TextView(host).apply {
+            text = "0000"
+            textSize = 68f
+            setAutoSizeTextTypeUniformWithConfiguration(26, 68, 2, TypedValue.COMPLEX_UNIT_SP)
+            maxLines = 1
+            setTextColor(palette.accent)
+            gravity = Gravity.CENTER
+            letterSpacing = .09f
+            setTypeface(android.graphics.Typeface.DEFAULT_BOLD)
+        }
+        addView(digits, LinearLayout.LayoutParams(-1, dp(92)))
+        val submitPulse = ProgressBar(host, null, android.R.attr.progressBarStyleSmall).apply {
+            indeterminateTintList = android.content.res.ColorStateList.valueOf(palette.accent)
+        }
+        addView(submitPulse, LinearLayout.LayoutParams(dp(24), dp(24)))
+        hint = TextView(host).apply {
+            text = "正在填写签到码"
+            textSize = 16f
+            setTextColor(palette.text)
+            gravity = Gravity.CENTER
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+            setPadding(0, dp(12), 0, 0)
+        }
+        addView(hint, LinearLayout.LayoutParams(-1, -2))
+    }
+}

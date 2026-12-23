@@ -7,7 +7,8 @@ internal data class SignAttempt(
     val submittedAt: Long,
     val elapsedStart: Long,
     val transcript: String = "",
-    val note: String = ""
+    val note: String = "",
+    val batchId: String = ""
 ) {
     enum class Step { WAIT, WARN, TIMEOUT, CHECK_DETAIL }
 
@@ -21,7 +22,7 @@ internal data class SignAttempt(
     fun record(status: Int, time: Long, version: String, result: Attendance? = null,
                course: ScheduleParser.Course? = null) = SignRecord(
         status = status, code = code, method = method, tsSubmit = submittedAt, tsResult = time,
-        asrText = transcript, note = note, appVersion = version,
+        asrText = transcript, note = note, batchId = batchId, appVersion = version,
         courseName = result?.course.orEmpty().ifBlank { course?.name.orEmpty() },
         courseStart = course?.start ?: 0, courseEnd = course?.end ?: 0,
         hoursText = result?.hours.orEmpty(), statsText = result?.stats.orEmpty(),

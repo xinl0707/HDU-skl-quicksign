@@ -31,7 +31,8 @@ data class SignRecord(
     val appVersion: String = "",
     val note: String = "",
     /** 语音签到时 MIMO 识别的转写依据（如「签到码是八五一七」）；手动输入为空 */
-    val asrText: String = ""
+    val asrText: String = "",
+    val batchId: String = ""
 ) {
     companion object {
         const val STATUS_SUCCESS = 0
@@ -58,5 +59,7 @@ internal data class RecordSummary(
     val method: String,
     val tsResult: Long,
     val statsText: String,
-    val account: String = ""
+    val account: String = "",
+    val tsSubmit: Long = tsResult,
+    val batchId: String = ""
 )
