@@ -39,8 +39,27 @@ import android.widget.TextView
  */
 class SettingsActivity : ComponentActivity() {
 
+    private val guideLocation = androidx.compose.runtime.mutableStateOf(false)
+    private val guideMic = androidx.compose.runtime.mutableStateOf(false)
+    private val guidePermissions = registerForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.RequestMultiplePermissions()
+    ) { updateGuidePermissions() }
+
+    private fun updateGuidePermissions() {
+        guideLocation.value = checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        guideMic.value = checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+    }
+
+    override fun onResume() {
+        super.onResume()
+        updateGuidePermissions()
+    }
+
     private var section = 0
     private lateinit var credStore: CredentialStore
+    private lateinit var nameInput: EditText
     private lateinit var userInput: EditText
     private lateinit var passInput: EditText
     private lateinit var mimoKeyInput: EditText
@@ -352,6 +371,15 @@ class SettingsActivity : ComponentActivity() {
             setLineSpacing(0f, 1.15f)
             setPadding(0, 0, 0, dp(12))
         })
+        accountBlock.addView(label("姓名（选填）", 13f, SUB))
+        nameInput = edit("请输入姓名").apply {
+            filters = arrayOf(android.text.InputFilter.LengthFilter(30))
+            setText(credStore.displayName())
+        }
+        accountBlock.addView(nameInput, LinearLayout.LayoutParams(-1, -2).apply {
+            topMargin = dp(4)
+            bottomMargin = dp(10)
+        })
         accountBlock.addView(label("学号（数字杭电账号）", 13f, SUB))
         userInput = edit("请输入学号").apply { setText(credStore.username() ?: "") }
         accountBlock.addView(userInput, LinearLayout.LayoutParams(
@@ -365,6 +393,7 @@ class SettingsActivity : ComponentActivity() {
             gravity = Gravity.CENTER_VERTICAL
         }
         passInput = edit("请输入密码", password = true).apply { setText(credStore.password() ?: "") }
+        autoSave(nameInput)
         autoSave(userInput)
         autoSave(passInput)
         passRow.addView(passInput, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
@@ -489,6 +518,9 @@ class SettingsActivity : ComponentActivity() {
 
         // ========== 课表 ==========
         val scheduleBlock = block("课表")
+        scheduleBlock.addView(switchRow("隐藏课表", "隐藏首页课程卡片，保留已导入的课表", credStore.hideSchedule()) {
+            credStore.setHideSchedule(it)
+        })
         val schedRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -674,7 +706,12 @@ class SettingsActivity : ComponentActivity() {
         appInfo.addView(linkRow("使用引导", "重新查看签到步骤、权限和登录方式") {
             val dialog = androidx.activity.ComponentDialog(this, android.R.style.Theme_DeviceDefault_NoActionBar)
             dialog.setContentView(androidx.compose.ui.platform.ComposeView(this).apply {
-                setContent { QuickSignTheme { Guide(done = { dialog.dismiss() }) } }
+                setContent { QuickSignTheme { Guide(
+                    location = guideLocation.value, microphone = guideMic.value,
+                    requestLocation = { guidePermissions.launch(arrayOf(android.Manifest.permission.ACCESS_FINE_LOCATION,
+                        android.Manifest.permission.ACCESS_COARSE_LOCATION)) },
+                    requestMic = { guidePermissions.launch(arrayOf(android.Manifest.permission.RECORD_AUDIO)) },
+                    done = { dialog.dismiss() }) } }
             })
             dialog.show()
         })
@@ -883,7 +920,7 @@ class SettingsActivity : ComponentActivity() {
             val user = userInput.text.toString().trim()
             val password = passInput.text.toString()
             if (user.isNotEmpty() && password.isNotEmpty()) {
-                credStore.save(user, password)
+                credStore.save(user, password, nameInput.text.toString())
                 accountDirty = false
             }
         }
@@ -906,9 +943,10 @@ class SettingsActivity : ComponentActivity() {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
             override fun afterTextChanged(s: android.text.Editable?) {
-                if (view === userInput || view === passInput) {
+                if (view === userInput || view === passInput || view === nameInput) {
                     if (view === userInput && !editingName && passInput.text.isNotEmpty()) {
                         passInput.text.clear()
+                        nameInput.text.clear()
                         passInput.hint = "更换学号后请重新输入密码"
                     }
                     editingName = view === userInput

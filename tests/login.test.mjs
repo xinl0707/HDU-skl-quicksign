@@ -77,12 +77,15 @@ test('captcha, cross-origin form and manual edits prevent submission', () => {
     assert.equal(r.button.clicks, 0);
 });
 
-async function probe(token, replies, user = null) {
-    const script = session.replace('/*expectedUser*/ null', JSON.stringify(user));
+async function probe(token, replies, user = null, saved = null) {
+    const script = session.replace('/*expectedUser*/ null', JSON.stringify(user))
+        .replace("/*savedSession*/ ''", JSON.stringify(saved));
     const calls = [];
     const ctx = {
         window: {}, URL, location: { origin: 'https://skl.hdu.edu.cn' },
-        localStorage: { getItem: () => token, removeItem: key => {
+        localStorage: { getItem: () => token, setItem: (key, v) => {
+            if (key === 'sessionId') token = v;
+        }, removeItem: key => {
             if (key === 'sessionId') token = '';
         } }, setTimeout, clearTimeout,
         async fetch(url, options) {
@@ -91,6 +94,7 @@ async function probe(token, replies, user = null) {
             return { status, json: async () => body };
         }
     };
+    if (saved) ctx.location.pathname = '/.quicksign-session-check';
     assert.equal(runInNewContext(script, ctx), 'pending');
     assert.equal(runInNewContext(script, ctx), 'pending');
     await new Promise(resolve => setImmediate(resolve));
@@ -212,4 +216,18 @@ test('SKL top-level id, not classNo or userName, identifies an eight-digit stude
     const stale = await probe('stale', [[401, {}], [200, response]], other);
     assert.equal(stale.result, 'mismatch');
     assert.equal(stale.token, 'stale');
+});
+
+test('restore only a server-verified session for the same student on preflight', async () => {
+    const user = '10000001';
+    const restored = await probe('', [[200, {id:user}]], user, 'cached');
+    assert.equal(restored.token, 'cached');
+    assert.equal(restored.calls[0].headers['X-Auth-Token'], 'cached');
+    for (const reply of [[200, {id:'10000002'}], [503, {}], [200, {}]]) {
+        assert.equal((await probe('', [reply], user, 'cached')).token, '');
+    }
+    assert.equal((await probe('', [[401, {}], [401, {}]], user, 'old')).token, '');
+    const active = await probe('live', [[200, {id:user}]], user, 'cached');
+    assert.equal(active.token, 'live');
+    assert.equal(active.calls[0].headers['X-Auth-Token'], 'live');
 });

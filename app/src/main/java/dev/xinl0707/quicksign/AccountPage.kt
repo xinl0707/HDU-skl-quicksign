@@ -14,9 +14,8 @@ import org.json.JSONTokener
 /** The home screen and primary account share the default profile. Other accounts never do. */
 internal class AccountPage(
     private val host: MultiAccountActivity,
-    val id: String,
-    val label: String,
-    user: String, credentials: CredentialStore
+    val member: AccountMember,
+    credentials: CredentialStore
 ) {
     companion object {
         fun cleanOldProfiles(keep: Set<String>) {
@@ -29,6 +28,10 @@ internal class AccountPage(
             }
         }
     }
+    val id get() = member.id
+    val label get() = member.label
+    private val recovery = LoginRecovery()
+    private var locating = false
     private val profile = credentials.browserProfile()
     val view = WebView(host)
     var status by mutableStateOf("正在连接学校…")
@@ -56,7 +59,7 @@ internal class AccountPage(
             loginError = false
             DebugLog.info("登录", "当前独立网页的用户信息已验证")
             status = "已登录，正在检查签到页"
-        }, isolatedUser = user, saveCookies = {
+        }, isolatedUser = member.user, saveCookies = {
             if (profile == null) LoginSession.flush()
             else LoginSession.flush(WebViewCompat.getProfile(view).cookieManager)
         })
@@ -90,6 +93,7 @@ internal class AccountPage(
                     epoch++
                     checking = false
                     ready = false
+                    locating = false
                     if (attempt != null && LoginSession.isAuth(url)) {
                         allowLateCheck = false
                         finish(BatchOutcome.UNKNOWN, "登录已过期，请核对学校记录")
@@ -158,6 +162,8 @@ internal class AccountPage(
 
     fun reload() {
         if (closed || (attempt != null && outcome?.retryable != true)) return
+        recovery.cancel()
+        locating = false
         epoch++
         checking = false
         ready = false
@@ -178,7 +184,13 @@ internal class AccountPage(
         login.open()
     }
 
-    fun tick() {
+    val displayStatus get() = when {
+        ready || attempt != null || recovery.attempts == 0 -> status
+        recovery.exhausted && loginError -> "已刷新 3 次 · $status"
+        else -> "自动刷新 ${recovery.attempts}/3 · $status"
+    }
+
+    fun tick(viewing: Boolean) {
         if (closed || !active || (finished && outcome != BatchOutcome.UNKNOWN)) return
         val now = SystemClock.elapsedRealtime()
         val current = attempt
@@ -188,6 +200,14 @@ internal class AccountPage(
             return
         }
         if (current == null) {
+            val stalled = loginError || (!ready && now - started >= 25000)
+            val permissionMissing = locating && host.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) !=
+                PackageManager.PERMISSION_GRANTED
+            if (recovery.shouldReload(now, stalled, viewing || login.requiresUser || permissionMissing)) {
+                reload()
+                return
+            }
+            if (ready || viewing) started = now
             if (!documentReady) {
                 if (!loginError && now - started > 25000) status = "学校网页加载超时，请检查网络后刷新"
                 return
@@ -195,7 +215,7 @@ internal class AccountPage(
             login.check()
             if (!login.verified || !onForm() || now - lastReady > 1800) ready = false
             if (!login.verified || loginError) {
-                if (!loginError && now - started > 25000) status = "请打开网页检查登录或完成验证"
+                if (!loginError && !login.requiresUser && now - started > 25000) status = "请打开网页检查登录或完成验证"
                 return
             }
             if (!onForm() && !returnedToForm && LoginSession.isSite(view.url) &&
@@ -222,7 +242,7 @@ internal class AccountPage(
             val state = runCatching { JSONObject(JSONTokener(raw).nextValue() as String) }.getOrNull()
             if (current == null) {
                 val form = state?.optBoolean("sign") == true
-                val locating = form && state?.optBoolean("loc") != true
+                locating = form && state?.optBoolean("loc") != true
                 ready = onForm() && login.verified && !loginError && !locating &&
                     (form || state?.optBoolean("sign2") == true)
                 status = when {
@@ -264,7 +284,7 @@ internal class AccountPage(
         checking = false
         status = "正在填写签到码"
         attempt = SignAttempt(code, SignRecord.METHOD_MANUAL, System.currentTimeMillis(),
-            SystemClock.elapsedRealtime(), note = "多账号 · $label")
+            SystemClock.elapsedRealtime(), note = "多账号 · ${member.recordLabel}")
         runCatching { view.evaluateJavascript(SignInjector.jsFillCode(code), null) }
             .onFailure { finish(BatchOutcome.INCOMPLETE, "未能填写，请查看网页") }
     }

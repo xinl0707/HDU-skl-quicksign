@@ -62,10 +62,16 @@ class CredentialStore(context: Context, private val accountId: String = "") {
         }
     }
 
-    fun save(username: String, password: String) {
+    fun displayName(): String = prefs.getString("displayName", null)?.let { decrypt(it) }.orEmpty()
+    fun save(username: String, password: String) = save(username, password, null)
+
+    fun save(username: String, password: String, name: String?) {
         val previous = this.username()
         val edit = prefs.edit()
+        if (name != null) edit.putString("displayName", encrypt(name.trim()))
+        else if (previous != username) edit.remove("displayName")
         if (previous != username) {
+            edit.remove("verifiedSession").putLong("sessionEpoch", sessionEpoch() + 1)
             if (accountId.isEmpty()) {
                 // Even a manual web login without saved credentials may have an existing session.
                 edit.putBoolean("resetSession", true)
@@ -81,11 +87,40 @@ class CredentialStore(context: Context, private val accountId: String = "") {
 
     fun credentialRevision() = prefs.getLong("credentialRevision", 0L)
     fun needsSessionReset() = prefs.getBoolean("resetSession", false)
-    fun setSessionReset(required: Boolean) = prefs.edit().putBoolean("resetSession", required).apply()
+    fun setSessionReset(required: Boolean) {
+        val edit = prefs.edit().putBoolean("resetSession", required)
+        if (required) edit.remove("verifiedSession").putLong("sessionEpoch", sessionEpoch() + 1)
+        edit.apply()
+    }
+
+    // Only used for a previously verified student in this account's private preferences.
+    // Version the encrypted payload so an old async write cannot revive a reset profile.
+    internal fun verifiedSession(user: String): String? {
+        if (needsSessionReset() || !user.matches(Regex("[0-9]{8}"))) return null
+        val sealed = prefs.getString("verifiedSession", null) ?: return null
+        val data = decrypt(sealed) ?: return null
+        val prefix = "$accountId|$user|${sessionEpoch()}|"
+        return if (data.startsWith(prefix)) data.substring(prefix.length).takeIf { it.isNotEmpty() } else null
+    }
+
+    internal fun sessionEpoch() = prefs.getLong("sessionEpoch", 0L)
+
+    internal fun rememberSession(user: String, epoch: Long, value: String) {
+        if (value.length !in 1..8192 || !user.matches(Regex("[0-9]{8}")) || needsSessionReset() ||
+            epoch != sessionEpoch() || username() != user || verifiedSession(user) == value) return
+        val sealed = encrypt("$accountId|$user|$epoch|$value")
+        if (epoch == sessionEpoch()) prefs.edit().putString("verifiedSession", sealed).apply()
+    }
+
+    internal fun forgetSession() {
+        prefs.edit().remove("verifiedSession").putLong("sessionEpoch", sessionEpoch() + 1).apply()
+    }
 
     fun username(): String? = prefs.getString("username", null)?.let { decrypt(it) }
     fun password(): String? = prefs.getString("password", null)?.let { decrypt(it) }
     fun hasCredentials(): Boolean = !username().isNullOrEmpty() && !password().isNullOrEmpty()
+    fun hideSchedule() = prefs.getBoolean("hideSchedule", false)
+    fun setHideSchedule(value: Boolean) = prefs.edit().putBoolean("hideSchedule", value).apply()
     fun autoLogin(): Boolean = prefs.getBoolean("autoLogin", true)
     fun setAutoLogin(enabled: Boolean) = prefs.edit().putBoolean("autoLogin", enabled).apply()
 
@@ -101,11 +136,13 @@ class CredentialStore(context: Context, private val accountId: String = "") {
 
     internal fun forgetBrowserProfile() {
         check(accountId.isNotEmpty())
+        forgetSession()
         prefs.edit().putString("webProfile", newProfile()).apply()
     }
 
     fun clear() {
-        prefs.edit().remove("username").remove("password").remove("webProfile").apply()
+        forgetSession()
+        prefs.edit().remove("username").remove("password").remove("webProfile").remove("displayName").apply()
     }
 
     // ------------------------------------------------------------------ 语音引擎配置

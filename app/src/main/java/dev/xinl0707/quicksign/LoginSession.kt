@@ -10,7 +10,7 @@ import android.webkit.WebStorage
 import org.json.JSONObject
 import org.json.JSONTokener
 
-/** One WebView owns the cookies, storage and redirects. No password or token cache. */
+/** One WebView owns the cookies, storage and redirects. The local preflight may restore a verified session for the same student. */
 internal class LoginSession(
     private val view: WebView,
     private val credentials: CredentialStore,
@@ -22,8 +22,8 @@ internal class LoginSession(
     private val saveCookies: () -> Unit = { flush() }
 ) {
     companion object {
-        // Intercept locally before the SPA can redirect. Cookies and DOM storage never
-        // leave this profile, and only the normal userinfo request goes to the server.
+        // Probe locally before the SPA can redirect. Only userinfo goes to the server.
+        // Cookies stay in the browser profile. A saved session must pass the same identity check.
         const val CHECK_URL = "https://skl.hdu.edu.cn/.quicksign-session-check"
         fun localCheckPage(request: WebResourceRequest): WebResourceResponse? {
             if (!request.isForMainFrame || request.method != "GET" ||
@@ -61,10 +61,29 @@ internal class LoginSession(
     private fun script(name: String) = view.context.assets.open(name).bufferedReader().use { it.readText() }
     private val source by lazy { script("session.js") }
     private var probe = ""
+    private var preflightProbe = ""
+    private var expected: String? = null
+    private var sessionEpoch = 0L
+
     fun open() {
-        val expected = isolatedUser ?: credentials.username()
-        probe = source.replace("/*expectedUser*/ null", expected?.let { JSONObject.quote(it) } ?: "null")
-        view.loadUrl(CHECK_URL)
+        val page = ++generation
+        busy = true
+        io.execute {
+            val user = isolatedUser ?: credentials.username()
+            val epoch = credentials.sessionEpoch()
+            val saved = user?.let { credentials.verifiedSession(it) }
+            view.post {
+                if (page != generation) return@post
+                busy = false
+                expected = user
+                sessionEpoch = epoch
+                probe = source.replace("/*expectedUser*/ null", user?.let { JSONObject.quote(it) } ?: "null")
+                    .replace("/*remember*/ false", "true")
+                preflightProbe = if (saved == null) probe else
+                    probe.replace("/*savedSession*/ ''", JSONObject.quote(saved))
+                view.loadUrl(CHECK_URL)
+            }
+        }
     }
     private fun resetPending() = isolatedUser == null && credentials.needsSessionReset()
     private val form by lazy { script("login.js") }
@@ -75,6 +94,8 @@ internal class LoginSession(
     private var nextCheck = 0L
     private var attempts = 0
     private var formSince = 0L
+    private var needsUser = false
+    val requiresUser get() = needsUser || (cycle.submitted && isAuth(view.url))
     private var blankReloaded = false
     private val cycle = LoginCycle(credentials.credentialRevision(), credentials.autoLogin())
     private fun currentCredentials() = cycle.matches(credentials.credentialRevision(), credentials.autoLogin())
@@ -103,6 +124,7 @@ internal class LoginSession(
 
     fun reset() {
         // The guide can save credentials while this Activity stays resumed.
+        needsUser = false
         cycle.restart(credentials.credentialRevision(), credentials.autoLogin())
         blankReloaded = false
         navigating(null)
@@ -136,6 +158,7 @@ internal class LoginSession(
         if (!cycle.submitted || !isAuth(url)) nextCheck = 0
         attempts = 0
         formSince = 0L
+        if (url != CHECK_URL) preflightProbe = ""
         if (isSite(url)) DebugLog.info("登录", "开始加载签到页")
         if (!isAuth(url)) return
         DebugLog.info("登录", "进入数字杭电认证页")
@@ -151,6 +174,7 @@ internal class LoginSession(
     }
 
     private fun handOff(reason: String, canRetry: Boolean = false) {
+        needsUser = !canRetry || cycle.submitted
         cycle.manualOnly = true
         DebugLog.warn("登录", reason)
         message(reason)
@@ -165,7 +189,7 @@ internal class LoginSession(
         when {
             isSite(url) -> {
                 if (lastProbeAt == 0L) lastProbeAt = SystemClock.elapsedRealtime()
-                evaluate(probe, ::onProbe)
+                evaluate(if (url == CHECK_URL) preflightProbe.ifEmpty { probe } else probe, ::onProbe)
             }
             isAuth(url) && !cycle.manualOnly -> {
                 if (!currentCredentials()) {
@@ -188,7 +212,7 @@ internal class LoginSession(
                 })()""") { state ->
                     when {
                         state == "content" -> checkForm()
-                        state == "blank" && !blankReloaded && now - formSince >= 8000 -> {
+                        state == "blank" && isolatedUser == null && !blankReloaded && now - formSince >= 8000 -> {
                             blankReloaded = true
                             progress("认证页空白，正在重新加载一次…")
                             view.reload()
@@ -251,6 +275,7 @@ internal class LoginSession(
                             nextCheck = SystemClock.elapsedRealtime() + 500
                         }
                         "edited" -> handOff("已暂停自动填写，请继续手动登录。")
+                        "manual" -> handOff("请检查登录表单或手动登录。", true)
                         "unstable" -> handOff("登录页反复清空输入框，请点重试。", true)
                         else -> handOff("无法安全填写当前表单，可重试或手动登录。", true)
                     }
@@ -272,7 +297,21 @@ internal class LoginSession(
         }
     }
 
-    private fun onProbe(result: String) {
+    private fun onProbe(response: String) {
+        val user = expected
+        val epoch = sessionEpoch
+        val result = if (response.startsWith("verified:") && user != null && LoginSession.isSite(view.url)) {
+            io.execute {
+                runCatching { credentials.rememberSession(user, epoch, response.removePrefix("verified:")) }
+                    .onFailure { DebugLog.warn("登录", "无法保存登录状态") }
+            }
+            "ok:token"
+        } else response
+        if (result == "mismatch" || result == "expired" || result == "ok:cookie" || result.startsWith("login:")) {
+            preflightProbe = ""
+            if (credentials.sessionEpoch() == epoch) credentials.forgetSession()
+            sessionEpoch = credentials.sessionEpoch()
+        }
         val now = SystemClock.elapsedRealtime()
         when {
             result == "pending" || result == "skip" -> {
@@ -281,6 +320,7 @@ internal class LoginSession(
             }
             result == "mismatch" -> {
                 verified = false
+                needsUser = true
                 failed("学校返回的学号与所选账号不符，请重新登录")
             }
             result == "ok:token" || result == "ok:cookie" -> {
@@ -300,6 +340,7 @@ internal class LoginSession(
                 failures = 0
                 redirects = 0
                 authPages = 0
+                needsUser = false
                 cycle.submitted = false
                 cycle.manualOnly = false
                 if (!verified || recovered) {

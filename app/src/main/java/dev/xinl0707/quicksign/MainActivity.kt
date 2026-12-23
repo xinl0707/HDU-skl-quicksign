@@ -362,6 +362,7 @@ class MainActivity : ComponentActivity() {
 
     /** 重新从本地课表缓存解析并刷新显示（设置页导入/清除后返回主界面调用） */
     private fun refreshScheduleFromStore() {
+        (courseText.parent as View).visibility = if (credStore.hideSchedule()) View.GONE else View.VISIBLE
         val cached = credStore.scheduleCacheIcs()
         if (loadedSchedule == cached) return updateCourseDisplay()
         loadedSchedule = cached
@@ -585,6 +586,7 @@ class MainActivity : ComponentActivity() {
             setPadding(0, 0, 0, dp(if (compact) 4 else 10))
         }
         val courseCard = LinearLayout(this).apply {
+            visibility = if (credStore.hideSchedule()) View.GONE else View.VISIBLE
             orientation = LinearLayout.VERTICAL
             background = roundedBg(LIGHT, 16)
             setPadding(dp(12), 0, dp(12), 0)
@@ -1123,7 +1125,7 @@ class MainActivity : ComponentActivity() {
             page.post {
                 android.os.Looper.myQueue().addIdleHandler {
                     if (page.isAttachedToWindow && !isFinishing && !isDestroyed &&
-                        !isPaused && scroll.scrollY == 0 && !credStore.disclaimerAccepted()) {
+                        !isPaused && !credStore.disclaimerAccepted()) {
                         showGuideSteps(preload = true)
                     }
                     false
@@ -1151,10 +1153,10 @@ class MainActivity : ComponentActivity() {
                         },
                         requestMic = { permissionsLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO)) },
                         onStep = credStore::setGuide,
-                        setup = { user, password ->
+                        setup = { user, password, name ->
                             kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                                 runCatching {
-                                    credStore.save(user, password)
+                                    credStore.save(user, password, name)
                                     credStore.setAutoLogin(true)
                                 }.isSuccess
                             }
@@ -2502,7 +2504,8 @@ class MainActivity : ComponentActivity() {
         }
         if (permissions.any { !it.value } && guideOverlay != null &&
             (Manifest.permission.RECORD_AUDIO in permissions || !hasLocationPermission())) {
-            toast("未授权，可继续设置。稍后可在系统设置中开启权限。")
+            toast(if (Manifest.permission.RECORD_AUDIO in permissions) "麦克风未开启，可使用键盘签到。"
+                else "必须开启精确定位才能继续，请在系统设置中允许精确位置。")
         } else if (Manifest.permission.RECORD_AUDIO in permissions && !hasRecordPermission()) {
             toastOnce("no-record", "未授予麦克风权限，可手动输入签到码")
         }

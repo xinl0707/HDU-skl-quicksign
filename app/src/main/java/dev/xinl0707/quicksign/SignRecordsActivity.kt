@@ -13,6 +13,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import top.yukonga.miuix.kmp.basic.Card
@@ -76,7 +78,7 @@ class SignRecordsActivity : ComponentActivity() {
                     Text("暂无签到记录", fontSize = 19.sp, fontWeight = FontWeight.Bold)
                     Text("签到后可在这里查看结果和导出报告。", Modifier.padding(top = 8.dp), color = colors.onSurfaceVariantSummary)
                 }
-                else -> LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp),
+                else -> LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp),
                     contentPadding = PaddingValues(bottom = 20.dp)) {
                     items(list, key = { it.id }) { record ->
                         Box(Modifier.animateItem()) { RecordCard(record, { open(record.id) }) {
@@ -113,22 +115,33 @@ private fun RecordCard(record: RecordSummary, open: () -> Unit, delete: () -> Un
         SignRecord.STATUS_INVALID -> "未收到确认"
         else -> "输入失败"
     }
-    val method = if (record.account.isNotEmpty()) record.account else if (record.method == SignRecord.METHOD_VOICE) "语音签到" else "键盘签到"
+    val method = if (record.account.isNotEmpty()) record.account.removePrefix("多账号 · ") else if (record.method == SignRecord.METHOD_VOICE) "语音签到" else "键盘签到"
     val courseTime = if (record.courseStart > 0 && record.courseEnd > 0)
         "${startTime.format(Instant.ofEpochMilli(record.courseStart))} - ${endTime.format(Instant.ofEpochMilli(record.courseEnd))}"
     else "未知"
-    Card(modifier = Modifier.fillMaxWidth(), insideMargin = PaddingValues(16.dp),
+    val tint = when {
+        success -> colors.primary
+        record.status == SignRecord.STATUS_INVALID -> colors.onSurfaceVariantSummary
+        else -> colors.error
+    }
+    Card(modifier = Modifier.fillMaxWidth(), insideMargin = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
         onClick = open, showIndication = true) {
-        Text(record.title, fontSize = 19.sp, fontWeight = FontWeight.Bold)
-        Text("$status · $method", Modifier.padding(vertical = 6.dp),
-            color = when { success -> colors.primary; record.status == SignRecord.STATUS_INVALID -> colors.onSurfaceVariantSummary; else -> colors.error })
-        Text("课程时间：$courseTime", color = colors.onSurfaceVariantSummary)
-        Text("签到时间：${resultTime.format(Instant.ofEpochMilli(record.tsResult))}",
-            color = colors.onSurfaceVariantSummary)
-        if (success && record.statsText.isNotBlank()) Text(record.statsText)
-        Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(record.code.ifEmpty { "—" }, Modifier.weight(1f), color = colors.primary,
-                fontSize = 24.sp, fontWeight = FontWeight.Bold)
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text(record.title, Modifier.weight(1f).padding(end = 8.dp), fontSize = 17.sp,
+                fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(status, Modifier.background(tint.copy(alpha = .10f), RoundedCornerShape(9.dp))
+                .padding(horizontal = 8.dp, vertical = 3.dp), color = tint, fontSize = 13.sp,
+                fontWeight = FontWeight.Bold)
+        }
+        if (courseTime != "未知") Text(courseTime, color = colors.onSurfaceVariantSummary, fontSize = 13.sp)
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(method, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(resultTime.format(Instant.ofEpochMilli(record.tsResult)),
+                    color = colors.onSurfaceVariantSummary, fontSize = 13.sp)
+            }
+            Text(record.code.ifEmpty { "—" }, color = colors.primary, fontSize = 19.sp,
+                fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
             TextButton(text = "删除", onClick = delete)
         }
     }

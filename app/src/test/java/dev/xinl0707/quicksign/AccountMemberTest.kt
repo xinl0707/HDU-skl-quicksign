@@ -25,22 +25,29 @@ class AccountMemberTest {
     private val first = AccountMember("abcd1-001", "20001234")
     private val second = AccountMember("abcd2-002", "30001234")
 
-    @Test fun sameSuffixAndSameUuidPrefixStayDistinct() {
-        val accounts = distinguishAccounts(listOf(main, first, second))
-        assertEquals(3, accounts.map { it.label }.distinct().size)
-        assertEquals("主账号 · ••••1234", accounts.first().label)
-        assertEquals("账号 #abcd1 · ••••1234", accounts[1].label)
-        accounts.forEach { assertFalse(it.label.contains(it.user)) }
+    @Test fun completeNumbersDistinguishSameSuffixInAccountUi() {
+        assertEquals("主 · 10001234", main.label)
+        assertEquals("副 · 20001234", first.label)
+        assertEquals("副 · 小林 · 30001234", second.copy(name = "小林").label)
+        assertFalse(first.recordLabel.contains(first.user))
+        assertEquals("主 · 未设置", AccountMember("", "").label)
     }
 
-    @Test fun reorderDoesNotSwapLabels() {
-        val input = listOf(first, second)
-        assertEquals(distinguishAccounts(input), distinguishAccounts(input.reversed()).reversed())
+    @Test fun refreshIsBoundedPerAccount() {
+        val recovery = LoginRecovery()
+        val other = LoginRecovery()
+        val attempts = (1L..120L).count { recovery.shouldReload(it * 1000, true, false) }
+        assertEquals(3, attempts)
+        assertEquals(0, other.attempts)
     }
 
-    @Test fun removingCollisionRestoresShortLabel() {
-        val accounts = distinguishAccounts(listOf(main, first, second))
-        assertEquals(listOf(main, first), distinguishAccounts(accounts.dropLast(1)))
-        assertEquals("主账号 · 未设置", AccountMember("", "").label)
+    @Test fun manualInterventionOrRecoveryCancelsPendingRefresh() {
+        val recovery = LoginRecovery()
+        assertFalse(recovery.shouldReload(0, true, false))
+        assertFalse(recovery.shouldReload(2000, true, true))
+        assertFalse(recovery.shouldReload(3000, true, false))
+        assertFalse(recovery.shouldReload(5000, false, false))
+        assertFalse(recovery.shouldReload(6000, true, false))
+        assertEquals(0, recovery.attempts)
     }
 }

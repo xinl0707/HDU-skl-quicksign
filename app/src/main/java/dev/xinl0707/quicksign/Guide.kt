@@ -34,10 +34,10 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 internal enum class GuideStep(val title: String, val summary: String) {
     START("欢迎使用上课啦", "到课后，跟着老师的报码完成签到。"),
-    ACCESS("按需开启权限", "两项权限都可以稍后再开。拒绝授权不会阻止登录。"),
+    ACCESS("开启签到权限", "精确定位为必需权限，麦克风仅在使用语音签到时需要。"),
     TOOLS("认识签到首页", "从上到下看一遍。下方是示例，不会实际提交。"),
     MIMO("配置 MiMo 语音", "可选功能。只想手动输入时，直接跳过即可。"),
-    ACCOUNT("选择登录方式", "登录由数字杭电完成。遇到验证码时，请在学校网页上手动验证。");
+    ACCOUNT("保存账号登录", "账号信息加密保存在本机。遇到验证码时请在学校网页上完成验证。");
 
     companion object {
         fun restore(value: String?) = if (value == null) null else entries.find { it.name == value } ?: START
@@ -50,25 +50,35 @@ internal fun Guide(
     location: Boolean = false, microphone: Boolean = false,
     requestLocation: (() -> Unit)? = null, requestMic: (() -> Unit)? = null,
     saveMiMo: (suspend (String, Boolean) -> Boolean)? = null,
-    onStep: (GuideStep) -> Unit = {}, setup: (suspend (String, String) -> Boolean)? = null,
+    onStep: (GuideStep) -> Unit = {}, setup: (suspend (String, String, String) -> Boolean)? = null,
     done: () -> Unit
 ) {
     var current by remember { mutableStateOf(initial) }
+    LaunchedEffect(location) {
+        if (!location && current > GuideStep.ACCESS) {
+            current = GuideStep.ACCESS
+            onStep(GuideStep.ACCESS)
+        }
+    }
+    if (current == GuideStep.START || current == GuideStep.ACCESS) WarmAccountInput()
     var savingKey by remember { mutableStateOf(false) }
-    var editing by remember { mutableStateOf(false) }
+    var skippedVoice by remember { mutableStateOf(false) }
+    fun previous() = if (current == GuideStep.ACCOUNT && skippedVoice) GuideStep.TOOLS
+        else GuideStep.entries[current.ordinal - 1]
     val colors = MiuixTheme.colorScheme
     fun move(target: GuideStep) {
-        if (target == current) return
+        if (target == current || (current == GuideStep.ACCESS && target > current && !location)) return
+        if (target == GuideStep.ACCOUNT) skippedVoice = current == GuideStep.TOOLS
         onStep(target)
         current = target
     }
-    BackHandler(editing || current != GuideStep.START) {
+    BackHandler(current != GuideStep.START) {
         if (savingKey) return@BackHandler
-        if (editing) editing = false else GuideStep.entries.getOrNull(current.ordinal - 1)?.let(::move)
+        move(previous())
     }
     Column(Modifier.fillMaxSize().background(colors.background).safeDrawingPadding().imePadding()
         .padding(horizontal = 22.dp)) {
-        Text(if (editing) "账号设置" else "使用引导    ${current.ordinal + 1} / ${GuideStep.entries.size}",
+        Text("使用引导    ${current.ordinal + 1} / ${GuideStep.entries.size}",
             modifier = Modifier.padding(vertical = 16.dp), color = colors.primary, fontWeight = FontWeight.Bold)
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             GuideStep.entries.forEach {
@@ -76,30 +86,34 @@ internal fun Guide(
                 Box(Modifier.weight(1f).height(5.dp).background(tint, RoundedCornerShape(4.dp)))
             }
         }
-        AnimatedContent(if (editing) GuideStep.entries.size else current.ordinal,
+        AnimatedContent(current.ordinal,
             transitionSpec = {
                 val direction = if (targetState > initialState) 1 else -1
-                (slideInHorizontally(tween(290)) { direction * it / 5 } + fadeIn(tween(240))) togetherWith
-                    (slideOutHorizontally(tween(230)) { -direction * it / 6 } + fadeOut(tween(155)))
+                ((slideInHorizontally(tween(290)) { direction * it / 5 } + fadeIn(tween(240))) togetherWith
+                    (slideOutHorizontally(tween(230)) { -direction * it / 6 } + fadeOut(tween(155)))).using(null)
             }, modifier = Modifier.weight(1f), label = "引导切换") { index ->
             Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(vertical = 22.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                val step = GuideStep.entries.getOrNull(index)
-                if (step == null) {
-                    if (setup != null) AccountSetup(setup, { editing = false }, done)
-                    return@Column
-                }
+                val step = GuideStep.entries[index]
                 Text(step.title, modifier = Modifier.semantics { heading() }, fontSize = 28.sp,
                     fontWeight = FontWeight.Bold, color = colors.onBackground)
                 Text(step.summary, color = colors.onSurfaceVariantSummary, lineHeight = 23.sp)
                 when (step) {
                     GuideStep.START -> {
-                        GuideItem("01    登录数字杭电", "可以保存账号自动登录，也可以只在学校网页上登录。")
+                        GuideItem("01    登录数字杭电", "保存学号和密码后自动登录，已有登录有效时直接进入签到页。")
                         GuideItem("02    输入四位码", "等首页显示签到就绪，输入第 4 位后会自动提交，无需再点确认。")
                         GuideItem("03    核对结果", "看到签到完成后可在记录中回看。未收到确认时，先点「查看网页」核对考勤。")
                     }
                     GuideStep.ACCESS -> {
-                        GuideItem("精确定位", "学校可能需要定位来核验到课位置。", requestLocation, location)
+                        GuideItem("精确定位", "请允许精确位置，只有大致位置时无法继续。", requestLocation, location)
+                        if (!location) {
+                            val context = androidx.compose.ui.platform.LocalContext.current
+                            GuideAction("前往系统权限设置", false) {
+                                context.startActivity(android.content.Intent(
+                                    android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                    android.net.Uri.parse("package:${context.packageName}")))
+                            }
+                        }
                         GuideItem("麦克风", "手动输入无需录音。语音功能需另配 MiMo API Key，监听时音频片段会上传至识别服务。", requestMic, microphone)
                     }
                     GuideStep.TOOLS -> {
@@ -120,22 +134,20 @@ internal fun Guide(
                         }
                     }
                     GuideStep.ACCOUNT -> {
-                        GuideItem("保存账号", "学号和密码加密保存在本机。开启自动登录后，会在学校认证页自动填表并尝试登录。")
-                        GuideItem("网页登录", "无需在应用设置中保存密码。学校的登录状态过期后，需再次登录。")
+                        if (setup != null) AccountSetup(setup, done)
+                        else GuideItem("保存账号", "在设置的账号页保存学号和密码，已有登录有效时可直接进入签到页。")
                     }
                 }
-                if (step != GuideStep.ACCOUNT) {
+                if (step != GuideStep.ACCOUNT && !savingKey) {
                     val next = GuideStep.entries[step.ordinal + 1]
-                    if (!savingKey) GuideAction(
-                        if (step == GuideStep.MIMO && saveMiMo != null) "跳过，选择登录方式" else next.title,
-                        step != GuideStep.MIMO || saveMiMo == null
-                    ) { move(next) }
-                } else if (setup != null) {
-                    GuideAction("设置自动登录", true) { editing = true }
-                    GuideAction("直接网页登录", false, done)
-                } else GuideAction("返回设置", true, done)
+                    GuideAction(if (step == GuideStep.MIMO) "跳过配置" else next.title,
+                        step != GuideStep.MIMO, enabled = step != GuideStep.ACCESS || location) { move(next) }
+                    if (step == GuideStep.TOOLS) GuideAction("跳过配置", false) { move(GuideStep.ACCOUNT) }
+                } else if (step == GuideStep.ACCOUNT && setup == null) {
+                    GuideAction("返回设置", true) { done() }
+                }
                 if (!savingKey && step != GuideStep.START) GuideAction("上一步", false) {
-                    move(GuideStep.entries[step.ordinal - 1])
+                    if (current == step) move(previous())
                 }
             }
         }
@@ -212,19 +224,17 @@ private fun MiMoSetup(
 }
 
 @Composable
-internal fun AccountSetup(save: suspend (String, String) -> Boolean, back: () -> Unit, done: () -> Unit,
-    multi: Boolean = false, initialUser: String = "", initialPassword: String = "") {
+internal fun AccountSetup(save: suspend (String, String, String) -> Boolean, done: () -> Unit,
+    multi: Boolean = false, initialName: String = "", initialUser: String = "", initialPassword: String? = "") {
     val colors = MiuixTheme.colorScheme
+    var name by remember { mutableStateOf(initialName) }
     var user by remember { mutableStateOf(initialUser) }
-    var password by remember { mutableStateOf(initialPassword) }
+    var password by remember(initialPassword) { mutableStateOf(initialPassword.orEmpty()) }
     var error by remember { mutableStateOf("") }
     var saving by remember { mutableStateOf(false) }
-    if (!multi) Text("登录数字杭电", fontSize = 27.sp, fontWeight = FontWeight.Bold, color = colors.onBackground)
-    Text(if (multi) "学号和密码仅加密保存在本机。更换学号后，请重新输入密码。" else "仅在点保存后，应用才会加密保存学号和密码，并开启自动登录。可随时在「设置 → 账号」关闭。",
-        color = colors.onSurfaceVariantSummary, lineHeight = 22.sp)
     @Composable fun field(title: String, value: String, secret: Boolean, change: (String) -> Unit) {
         Text(title, color = colors.onBackground, fontWeight = FontWeight.Bold)
-        BasicTextField(value, onValueChange = { error = ""; change(it) }, enabled = !saving,
+        BasicTextField(value, onValueChange = { error = ""; change(it) }, enabled = !saving && initialPassword != null,
             modifier = Modifier.fillMaxWidth().background(colors.surfaceContainer, RoundedCornerShape(18.dp))
                 .padding(17.dp), singleLine = true,
             textStyle = TextStyle(color = colors.onSurfaceContainer, fontSize = 17.sp),
@@ -232,26 +242,27 @@ internal fun AccountSetup(save: suspend (String, String) -> Boolean, back: () ->
             keyboardOptions = KeyboardOptions(keyboardType = if (secret) KeyboardType.Password else KeyboardType.Text),
             visualTransformation = if (secret) PasswordVisualTransformation() else VisualTransformation.None)
     }
+    field("姓名（选填）", name, false) { name = it.take(30) }
     field("学号", user, false) { next ->
         password = passwordAfterUserEdit(user, next, password)
         user = next
     }
     field("数字杭电密码", password, true) { password = it }
     if (error.isNotEmpty()) Text(error, color = colors.error)
-    GuideAction(if (saving) "正在保存…" else if (multi) "保存账号" else "保存并登录", true) {
+    GuideAction(if (saving) "正在保存…" else if (multi) "保存账号" else "保存并登录", true, enabled = initialPassword != null && !saving) {
         if (user.isBlank() || password.isEmpty()) error = "请填写学号和密码"
         else if (!saving) saving = true
     }
     BackHandler(saving) { }
     if (saving) {
         LaunchedEffect(Unit) {
-            if (save(user.trim(), password)) done()
+            if (save(user.trim(), password, name.trim())) done()
             else {
-                error = if (multi) "请检查学号是否重复，或稍后重试。" else "未能保存账号，请重试或返回选择网页登录。"
+                error = if (multi) "请检查学号是否重复，或稍后重试。" else "未能保存账号，请重试。"
                 saving = false
             }
         }
-    } else if (!multi) GuideAction("返回选择登录方式", false, back)
+    }
 }
 
 @Composable
@@ -263,17 +274,40 @@ private fun GuideItem(title: String, body: String, request: (() -> Unit)? = null
         Text(body, lineHeight = 22.sp, color = colors.onSurfaceVariantSummary)
         if (request != null) {
             if (granted) Text("已授权", color = colors.primary)
-            else GuideAction("允许使用$title", false, request)
+            else GuideAction("允许使用$title", false) { request() }
         }
     }
 }
 
 @Composable
-internal fun GuideAction(title: String, primary: Boolean, action: () -> Unit) {
+internal fun GuideAction(title: String, primary: Boolean, enabled: Boolean = true, action: () -> Unit) {
     val colors = MiuixTheme.colorScheme
     Text(title, modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp))
-        .background(if (primary) colors.primary else colors.primary.copy(alpha = .1f))
-        .clickable(role = Role.Button, onClick = action).padding(15.dp),
+        .background(if (!enabled) colors.onBackground.copy(alpha = .08f) else if (primary) colors.primary else colors.primary.copy(alpha = .1f))
+        .clickable(enabled = enabled, role = Role.Button, onClick = action).padding(15.dp),
         textAlign = TextAlign.Center, fontWeight = FontWeight.Bold,
-        color = if (primary) colors.onPrimary else colors.onBackground)
+        color = if (!enabled) colors.onSurfaceVariantSummary else if (primary) colors.onPrimary else colors.onBackground)
+}
+
+private var inputInitialized = false
+
+// Initialize text input after the first frame without placing a focusable field on screen.
+@Composable
+internal fun WarmAccountInput() {
+    var warm by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        if (!inputInitialized) {
+            kotlinx.coroutines.delay(480)
+            warm = true
+            kotlinx.coroutines.delay(160)
+            inputInitialized = true
+            warm = false
+        }
+    }
+    if (warm) androidx.compose.ui.layout.Layout(content = {
+        Column { AccountSetup(save = { _, _, _ -> false }, done = {}, multi = true) }
+    }) { children, bounds ->
+        children.single().measure(androidx.compose.ui.unit.Constraints(maxWidth = bounds.maxWidth))
+        layout(bounds.minWidth, bounds.minHeight) {}
+    }
 }

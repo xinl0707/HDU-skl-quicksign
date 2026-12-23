@@ -3,7 +3,14 @@ package dev.xinl0707.quicksign
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.*
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.border
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.foundation.Canvas
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalFocusManager
@@ -59,9 +66,10 @@ internal class MultiAccountActivity : ComponentActivity() {
     private suspend fun refresh() {
         members = withContext(Dispatchers.IO) {
             val ids = listOf("") + registry.getStringSet("ids", emptySet()).orEmpty().sorted()
-            distinguishAccounts(ids.map {
-                AccountMember(it, CredentialStore(this@MultiAccountActivity, it).username().orEmpty())
-            })
+            ids.map {
+                val store = CredentialStore(this@MultiAccountActivity, it)
+                AccountMember(it, store.username().orEmpty(), store.displayName())
+            }
         }
     }
 
@@ -106,7 +114,7 @@ internal class MultiAccountActivity : ComponentActivity() {
         try {
             discardUnusedProfiles()
             chosen.forEach {
-                opened.add(AccountPage(this, it.id, it.label, it.user, CredentialStore(this, it.id)))
+                opened.add(AccountPage(this, it, CredentialStore(this, it.id)))
             }
             pages = opened
             choose(selected)
@@ -203,7 +211,7 @@ internal class MultiAccountActivity : ComponentActivity() {
                 LaunchedEffect(pages) {
                     while (pages.isNotEmpty()) {
                         if (foreground) {
-                            pages.forEach { it.tick() }
+                            pages.forEach { it.tick(shown === it) }
                             if (!submitted && targets.any { !it.ready }) code = ""
                         }
                         delay(450)
@@ -219,11 +227,12 @@ internal class MultiAccountActivity : ComponentActivity() {
                     }
                 }
                 Content()
+                if (editor == null && pages.isEmpty()) WarmAccountInput()
             }
         }
     }
 
-    private data class Panel(val item: AccountMember?, val inRound: Boolean) {
+    private data class Panel(val item: AccountMember?, val inRound: Boolean, val loading: Boolean) {
         val title get() = when {
             item == null -> if (inRound) "本轮签到" else "多账号签到"
             item.id.isEmpty() -> "编辑主账号"
@@ -233,7 +242,7 @@ internal class MultiAccountActivity : ComponentActivity() {
     }
 
     @Composable private fun Content() {
-        val panel = Panel(editor, pages.isNotEmpty())
+        val panel = Panel(editor, pages.isNotEmpty(), members.isEmpty())
         val focus = LocalFocusManager.current
         val listScroll = rememberScrollState()
         LaunchedEffect(panel, shown) { focus.clearFocus(force = true) }
@@ -241,10 +250,20 @@ internal class MultiAccountActivity : ComponentActivity() {
         Column(Modifier.fillMaxSize().background(c.background).safeDrawingPadding().imePadding()) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically) {
-                AnimatedContent(shown?.label ?: panel.title, modifier = Modifier.weight(1f),
-                    label = "账号页标题") { title ->
+                Crossfade(shown?.label ?: panel.title, modifier = Modifier.weight(1f),
+                    animationSpec = tween(190), label = "账号页标题") { title ->
                     Text(title, color = c.onBackground, maxLines = 1, overflow = TextOverflow.Ellipsis,
                         fontWeight = FontWeight.Bold, fontSize = 23.sp)
+                }
+                androidx.compose.animation.AnimatedVisibility(!panel.loading && panel.item == null && !panel.inRound && shown == null,
+                    enter = scaleIn(tween(200)) + fadeIn(), exit = scaleOut(tween(160)) + fadeOut()) {
+                    Box(Modifier.padding(end = 6.dp).size(44.dp).clip(CircleShape)
+                        .semantics { contentDescription = "添加账号" }
+                        .clickable(enabled = !clearingMain, role = Role.Button) {
+                            editor = AccountMember(UUID.randomUUID().toString(), "")
+                        }, contentAlignment = Alignment.Center) {
+                        Text("＋", color = c.primary, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                    }
                 }
                 Text(if (shown != null) "收起网页" else "返回", Modifier.clip(RoundedCornerShape(16.dp))
                     .background(c.primary.copy(alpha = .09f)).clickable(role = Role.Button) {
@@ -252,7 +271,7 @@ internal class MultiAccountActivity : ComponentActivity() {
                     }.padding(horizontal = 18.dp, vertical = 13.dp), color = c.primary)
             }
             shown?.let { page ->
-                Text(page.status, Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 6.dp),
+                Text(page.displayStatus, Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 6.dp),
                     color = c.onSurfaceVariantSummary, fontSize = 14.sp)
             }
             Box(Modifier.fillMaxSize()) {
@@ -286,9 +305,9 @@ internal class MultiAccountActivity : ComponentActivity() {
                 ) {
                     AnimatedContent(panel, modifier = Modifier.fillMaxSize().background(c.background),
                         transitionSpec = {
-                            val direction = if (targetState.item == null && !targetState.inRound) -1 else 1
-                            (slideInHorizontally(tween(290)) { direction * it / 5 } + fadeIn(tween(230))) togetherWith
-                                (slideOutHorizontally(tween(230)) { -direction * it / 6 } + fadeOut(tween(145)))
+                            val direction = if (!initialState.loading && targetState.item == null && !targetState.inRound) -1 else 1
+                            ((slideInHorizontally(tween(290)) { direction * it / 5 } + fadeIn(tween(230))) togetherWith
+                                (slideOutHorizontally(tween(230)) { -direction * it / 6 } + fadeOut(tween(145)))).using(null)
                         }, label = "账号页面切换") { destination ->
                         val scroll = if (destination.item == null && !destination.inRound) listScroll
                             else rememberScrollState()
@@ -299,6 +318,7 @@ internal class MultiAccountActivity : ComponentActivity() {
                             .padding(horizontal = 18.dp, vertical = 12.dp),
                             verticalArrangement = Arrangement.spacedBy(12.dp)) {
                             when {
+                                destination.loading -> Text("正在读取账号…", color = c.onSurfaceVariantSummary)
                                 destination.item != null -> Edit(destination.item)
                                 destination.inRound -> Round()
                                 else -> Selection()
@@ -338,20 +358,15 @@ internal class MultiAccountActivity : ComponentActivity() {
                 if (store.username() == item.user) store.password().orEmpty() else ""
             }
         }
-        val password = initial
-        if (password == null) {
-            Text("正在读取账号…", color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
-            return
-        }
-        AccountSetup(save = { name, secret ->
+        AccountSetup(save = { name, secret, display ->
             if (members.any { it.id != item.id && it.user.equals(name, ignoreCase = true) }) false
             else {
                 val ids = members.map { it.id }.toSet() + item.id
                 val saved = withContext(Dispatchers.IO) {
                     runCatching {
                         val store = CredentialStore(this@MultiAccountActivity, item.id)
-                        if (store.username() != name || store.password() != secret) {
-                            store.save(name, secret)
+                        if (store.username() != name || store.password() != secret || item.name != display) {
+                            store.save(name, secret, display)
                         }
                         store.setAutoLogin(true)
                         updateIds(ids)
@@ -363,8 +378,8 @@ internal class MultiAccountActivity : ComponentActivity() {
                 }
                 saved
             }
-        }, back = { editor = null }, done = { editor = null }, multi = true,
-            initialUser = item.user, initialPassword = password)
+        }, done = { editor = null }, multi = true, initialName = item.name,
+            initialUser = item.user, initialPassword = initial)
         if (item.user.isNotBlank()) {
             GuideAction("重新登录此账号", false) {
                 sheet("清除当前登录状态？", "下次需要重新认证，已保存的学号和密码会保留。", primary = "确认") {
@@ -382,25 +397,37 @@ internal class MultiAccountActivity : ComponentActivity() {
 
     @Composable private fun AccountCheck(checked: Boolean) {
         val c = MiuixTheme.colorScheme
-        val tint by animateColorAsState(if (checked) c.primary else c.onSurfaceVariantSummary.copy(alpha = .45f),
-            tween(180), label = "勾选颜色")
-        Box(Modifier.size(23.dp).border(2.dp, tint, CircleShape), contentAlignment = Alignment.Center) {
-            androidx.compose.animation.AnimatedVisibility(checked,
-                enter = scaleIn(tween(170)) + fadeIn(), exit = scaleOut(tween(140)) + fadeOut()) {
-                Box(Modifier.size(23.dp).background(c.primary, CircleShape), contentAlignment = Alignment.Center) {
-                    Text("✓", color = c.onPrimary, fontSize = 15.sp, fontWeight = FontWeight.Bold)
-                }
-            }
+        val progress = animateFloatAsState(if (checked) 1f else 0f, tween(190), label = "圆形勾选")
+        val primary = c.primary
+        val onPrimary = c.onPrimary
+        val outline = c.onSurfaceVariantSummary.copy(alpha = .48f)
+        Canvas(Modifier.size(22.dp)) {
+            val t = progress.value
+            val r = size.minDimension / 2
+            drawCircle(outline, r - 1.dp.toPx(), style = Stroke(1.7.dp.toPx()))
+            drawCircle(primary, r * t)
+            val pivot = Offset(r * .85f, r * 1.32f)
+            val ink = onPrimary.copy(alpha = t)
+            drawLine(ink, pivot, Offset(r * .52f, r), 2.dp.toPx(), StrokeCap.Round)
+            drawLine(ink, pivot, Offset(r * (.85f + .66f * t), r * (1.32f - .68f * t)), 2.dp.toPx(), StrokeCap.Round)
         }
+    }
+
+    @Composable private fun Identity(member: AccountMember) {
+        val c = MiuixTheme.colorScheme
+        val accent = if (member.id.isEmpty()) c.primary else c.onSurfaceVariantSummary
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+            Text(member.role, Modifier.background(accent.copy(alpha = .12f), RoundedCornerShape(7.dp))
+                .padding(horizontal = 6.dp, vertical = 2.dp), color = accent, fontSize = 12.sp,
+                fontWeight = FontWeight.Bold)
+            Text(member.title, color = c.onSurfaceContainer, fontSize = 16.sp, fontWeight = FontWeight.Bold,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        if (member.name.isNotBlank()) Text(member.user, color = c.onSurfaceVariantSummary, fontSize = 14.sp)
     }
 
     @Composable private fun Selection() {
         val c = MiuixTheme.colorScheme
-        // The main account is always present once the registry has loaded.
-        if (members.isEmpty()) {
-            Text("正在读取账号…", color = c.onBackground)
-            return
-        }
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text("选择本次账号", Modifier.weight(1f), color = c.onBackground,
                 fontSize = 17.sp, fontWeight = FontWeight.Bold)
@@ -411,18 +438,20 @@ internal class MultiAccountActivity : ComponentActivity() {
         members.forEach { m -> key(m.id) {
             val checked = m.id in selected
             val shape = RoundedCornerShape(20.dp)
-            val outline by animateColorAsState(c.primary.copy(alpha = if (checked) .42f else 0f),
+            val outline = animateColorAsState(c.primary.copy(alpha = if (checked) .42f else 0f),
                 tween(180), label = "选中边框")
-            Row(Modifier.fillMaxWidth().background(c.surfaceContainer, shape).border(1.dp, outline, shape)
+            Row(Modifier.fillMaxWidth().background(c.surfaceContainer, shape)
+                .drawBehind {
+                    drawRoundRect(outline.value, cornerRadius = androidx.compose.ui.geometry.CornerRadius(20.dp.toPx()),
+                        style = Stroke(1.dp.toPx()))
+                }
                 .padding(horizontal = 8.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                 Row(Modifier.weight(1f).clip(shape).toggleable(checked, role = Role.Checkbox) {
                     selected = if (it) selected + m.id else selected - m.id
                 }.padding(horizontal = 10.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
                     AccountCheck(checked)
                     Column(Modifier.padding(start = 12.dp)) {
-                        Text(m.label.substringBefore(" · "), fontWeight = FontWeight.Bold,
-                            color = c.onSurfaceContainer, fontSize = 16.sp)
-                        Text(m.label.substringAfter(" · "), color = c.onSurfaceVariantSummary, fontSize = 14.sp)
+                        Identity(m)
                     }
                 }
                 Text("编辑", Modifier.clip(shape).clickable(role = Role.Button) { editor = m }
@@ -430,7 +459,7 @@ internal class MultiAccountActivity : ComponentActivity() {
                 if (m.id.isNotEmpty()) Text("移除", Modifier.clip(shape).clickable(role = Role.Button) {
                     sheet("移除 ${m.label}？", "将移除本机保存的该账号、密码和网页会话。", primary = "移除", destructive = true) {
                         CredentialStore(this@MultiAccountActivity, m.id).clear()
-                        members = distinguishAccounts(members - m)
+                        members = members - m
                         selected = selected - m.id
                         updateIds(members.map { it.id }.toSet())
                         discardUnusedProfiles()
@@ -438,7 +467,6 @@ internal class MultiAccountActivity : ComponentActivity() {
                 }.padding(horizontal = 12.dp, vertical = 14.dp), color = c.error)
             }
         } }
-        GuideAction("＋ 添加账号", false) { editor = AccountMember(UUID.randomUUID().toString(), "") }
         GuideAction(if (clearingMain) "正在切换账号…" else "进入所选账号（${selected.size}）", true) {
             when {
                 selected.isEmpty() -> notice("请至少选择一个账号")
@@ -474,15 +502,12 @@ internal class MultiAccountActivity : ComponentActivity() {
             else -> "就绪 $readyCount / ${chosen.size}"
         }
         Column(Modifier.fillMaxWidth().background(c.primary.copy(alpha = .09f), RoundedCornerShape(22.dp))
-            .padding(18.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            .animateContentSize().padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
             androidx.compose.animation.AnimatedContent(title, label = "签到进度") {
                 Text(it, color = c.primary, fontSize = 21.sp, fontWeight = FontWeight.Bold)
             }
-            Text(when {
-                submitted -> summary
-                ready -> "本次：" + chosen.joinToString("、") { it.label } + "。输入第 4 位后提交。"
-                else -> "点网页完成验证，或取消勾选暂不参与的账号。"
-            }, color = c.onBackground, lineHeight = 21.sp)
+            if (!ready || submitted) Text(if (submitted) summary else "打开网页完成验证，或取消勾选暂不参与的账号。",
+                color = c.onSurfaceVariantSummary, fontSize = 14.sp, lineHeight = 20.sp)
             if (submitted && pages.any { it.id !in targetIds && !it.finished })
                 Text("未提交的账号保留登录状态", color = c.onSurfaceVariantSummary)
         }
@@ -499,24 +524,23 @@ internal class MultiAccountActivity : ComponentActivity() {
                 val checked = p.id in targetIds
                 val selectable = !submitted && !p.finished
                 Row(Modifier.fillMaxWidth().background(c.surfaceContainer, RoundedCornerShape(18.dp))
-                    .padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    .padding(horizontal = 9.dp, vertical = 5.dp), verticalAlignment = Alignment.CenterVertically) {
                     val checkbox = if (selectable) Modifier.toggleable(checked, role = Role.Checkbox) {
                         if (!submitted) choose(if (it) targetIds + p.id else targetIds - p.id)
                     } else Modifier
-                    Column(Modifier.weight(1f).then(checkbox).padding(5.dp)) {
-                        val mark = when {
-                            selectable -> if (checked) "☑  " else "☐  "
-                            p.outcome == BatchOutcome.SUCCESS -> "✓  "
-                            else -> ""
+                    Row(Modifier.weight(1f).clip(RoundedCornerShape(14.dp)).then(checkbox)
+                        .padding(horizontal = 5.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        if (selectable) AccountCheck(checked)
+                        Column(Modifier.weight(1f).padding(start = if (selectable) 12.dp else 0.dp)) {
+                            Identity(p.member)
+                            val tint = when {
+                                p.outcome?.retryable == true -> c.error
+                                p.ready || p.outcome == BatchOutcome.SUCCESS -> c.primary
+                                else -> c.onSurfaceVariantSummary
+                            }
+                            Text(p.displayStatus, Modifier.animateContentSize(),
+                                color = tint, fontSize = 13.sp, lineHeight = 18.sp)
                         }
-                        Text(mark + p.label, color = c.onSurfaceContainer, fontWeight = FontWeight.Bold)
-                        val tint = when {
-                            p.outcome?.retryable == true -> c.error
-                            p.ready || p.outcome == BatchOutcome.SUCCESS -> c.primary
-                            else -> c.onSurfaceVariantSummary
-                        }
-                        Text(if (!checked && !p.finished) "未选中 · ${p.status}" else p.status,
-                            color = tint, fontSize = 14.sp, lineHeight = 20.sp)
                     }
                     if (selectable && !p.ready) Text("刷新", Modifier.clickable {
                         if (!submitted) { code = ""; p.reload() }
