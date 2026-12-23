@@ -4,9 +4,8 @@ import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
-import android.graphics.Bitmap
 import java.io.File
-import java.io.FileOutputStream
+import androidx.core.database.sqlite.transaction
 
 /**
  * 签到记录本地存储：SQLite（记录）+ 内部文件（网页截图）。
@@ -16,7 +15,7 @@ import java.io.FileOutputStream
  * - 截图：filesDir/signshots/rec_<id>.jpg（JPEG 质量 82，长边 ≤ 1080px）
  * - 上限：SignRecord.STATUS_MAX 条，超出清理最旧记录并连带删除其截图
  */
-class SignRecordStore(context: Context) : SQLiteOpenHelper(context, "sign_records.db", null, 2) {
+class SignRecordStore(context: Context) : SQLiteOpenHelper(context, "sign_records.db", null, 3) {
 
     private val appContext = context.applicationContext
 
@@ -38,7 +37,8 @@ class SignRecordStore(context: Context) : SQLiteOpenHelper(context, "sign_record
                 shot_path TEXT DEFAULT '',
                 app_version TEXT DEFAULT '',
                 note TEXT DEFAULT '',
-                asr_text TEXT DEFAULT ''
+                asr_text TEXT DEFAULT '',
+                batch_id TEXT NOT NULL DEFAULT ''
             )"""
         )
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_ts_submit ON records(ts_submit DESC)")
@@ -51,6 +51,7 @@ class SignRecordStore(context: Context) : SQLiteOpenHelper(context, "sign_record
                 db.execSQL("ALTER TABLE records ADD COLUMN asr_text TEXT DEFAULT ''")
             } catch (e: Exception) {}
         }
+        if (oldVersion < 3) db.execSQL("ALTER TABLE records ADD COLUMN batch_id TEXT NOT NULL DEFAULT ''")
     }
 
     /** 写入一条记录，返回自增 id（截图文件命名依赖） */
@@ -71,25 +72,60 @@ class SignRecordStore(context: Context) : SQLiteOpenHelper(context, "sign_record
             put("app_version", rec.appVersion)
             put("note", rec.note)
             put("asr_text", rec.asrText)
+            put("batch_id", rec.batchId)
         }
-        val id = writableDatabase.insert("records", null, cv)
-        if (id > 0) deleteOldIfNeeded()
+        val expired = mutableListOf<Long>()
+        val id = writableDatabase.transaction {
+            val inserted = insertOrThrow("records", null, cv)
+            rawQuery(
+                "SELECT id FROM records ORDER BY ts_submit DESC, id DESC LIMIT -1 OFFSET ?",
+                arrayOf(SignRecord.STATUS_MAX.toString())
+            ).use { cursor ->
+                while (cursor.moveToNext()) expired.add(cursor.getLong(0))
+            }
+            expired.forEach { delete("records", "id=?", arrayOf(it.toString())) }
+            inserted
+        }
+        expired.forEach(::removeLegacyImage)
         return id
     }
 
-    /** 按提交时间倒序取记录（最新在上） */
-    fun list(limit: Int = 200, offset: Int = 0): List<SignRecord> {
-        val out = mutableListOf<SignRecord>()
-        val db = readableDatabase
-        db.query(
-            "records", null, null, null, null, null, "ts_submit DESC",
-            "$offset, $limit"
+    // A late result may resolve only the original unconfirmed row. Never recreate deleted records.
+    internal fun resolveUnknown(id: Long, rec: SignRecord) {
+        val values = ContentValues().apply {
+            put("status", rec.status)
+            put("ts_result", rec.tsResult)
+            put("course_name", rec.courseName)
+            put("hours_text", rec.hoursText)
+            put("ratio_text", rec.ratioText)
+            put("stats_text", rec.statsText)
+        }
+        writableDatabase.update("records", values, "id=? AND status=?",
+            arrayOf(id.toString(), SignRecord.STATUS_INVALID.toString()))
+    }
+
+    internal fun summaries(): List<RecordSummary> {
+        val columns = arrayOf(
+            "id", "status", "course_name", "course_start", "course_end",
+            "code", "method", "ts_result", "stats_text",
+            "CASE WHEN note LIKE '多账号 · %' THEN note ELSE '' END AS account", "ts_submit", "batch_id"
+        )
+        return readableDatabase.query(
+            "records", columns, null, null, null, null,
+            "ts_submit DESC, id DESC", SignRecord.STATUS_MAX.toString()
         ).use { c ->
-            while (c.moveToNext()) {
-                out.add(recordFrom(c))
+            buildList {
+                while (c.moveToNext()) {
+                    add(RecordSummary(
+                        id = c.getLong(0), status = c.getInt(1), courseName = c.getString(2),
+                        courseStart = c.getLong(3), courseEnd = c.getLong(4),
+                        code = c.getString(5), method = c.getString(6),
+                        tsResult = c.getLong(7), statsText = c.getString(8), account = c.getString(9),
+                        tsSubmit = c.getLong(10), batchId = c.getString(11)
+                    ))
+                }
             }
         }
-        return out
     }
 
     fun get(id: Long): SignRecord? {
@@ -100,21 +136,16 @@ class SignRecordStore(context: Context) : SQLiteOpenHelper(context, "sign_record
             }
     }
 
-    /** 记录总数（列表页可显示统计） */
-    fun count(): Int {
-        readableDatabase.rawQuery("SELECT COUNT(*) FROM records", null).use { c ->
-            return if (c.moveToFirst()) c.getInt(0) else 0
-        }
+    fun deleteRecord(id: Long): Boolean {
+        val deleted = writableDatabase.delete("records", "id=?", arrayOf(id.toString())) > 0
+        if (deleted) removeLegacyImage(id)
+        return deleted
     }
 
-    /** 删除一条记录（连同其截图文件）；返回是否删除成功 */
-    fun deleteRecord(id: Long): Boolean {
-        val rec = get(id)
-        val deleted = writableDatabase.delete("records", "id=?", arrayOf(id.toString())) > 0
-        if (deleted && rec != null && rec.shotPath.isNotBlank()) {
-            try { shotFile(rec.shotPath).delete() } catch (e: Exception) {}
-        }
-        return deleted
+    private fun removeLegacyImage(id: Long) {
+        // Only delete legacy images generated by this app, never paths supplied by a database row.
+        val file = File(appContext.filesDir, "signshots/rec_$id.jpg")
+        if (file.exists() && !file.delete()) DebugLog.warn("记录", "旧截图未能清理")
     }
 
     private fun recordFrom(c: android.database.Cursor): SignRecord = SignRecord(
@@ -132,61 +163,8 @@ class SignRecordStore(context: Context) : SQLiteOpenHelper(context, "sign_record
         ratioText = c.getString(c.getColumnIndexOrThrow("ratio_text")),
         shotPath = c.getString(c.getColumnIndexOrThrow("shot_path")),
         appVersion = c.getString(c.getColumnIndexOrThrow("app_version")),
+        batchId = c.getString(c.getColumnIndexOrThrow("batch_id")),
         note = c.getString(c.getColumnIndexOrThrow("note")),
         asrText = try { c.getString(c.getColumnIndexOrThrow("asr_text")) } catch (e: Exception) { "" }
     )
-
-    /** 记录写入后补截图路径（截图命名依赖自增 id，故先 insert 再 update） */
-    fun updateShot(id: Long, relativePath: String) {
-        try {
-            writableDatabase.update("records", ContentValues().apply {
-                put("shot_path", relativePath)
-            }, "id=?", arrayOf(id.toString()))
-        } catch (e: Exception) {}
-    }
-
-    /** 超过上限：删除最旧记录并连带删除其截图文件 */
-    fun deleteOldIfNeeded(max: Int = SignRecord.STATUS_MAX) {
-        val db = writableDatabase
-        db.rawQuery("SELECT id FROM records ORDER BY ts_submit ASC LIMIT -1 OFFSET $max", null)
-            .use { c ->
-                while (c.moveToNext()) {
-                    val id = c.getLong(0)
-                    val rec = get(id)
-                    rec?.shotPath?.takeIf { it.isNotEmpty() }?.let { path ->
-                        try { File(appContext.filesDir, path).delete() } catch (e: Exception) {}
-                    }
-                    db.delete("records", "id=?", arrayOf(id.toString()))
-                }
-            }
-    }
-
-    /** 截图目录（filesDir/signshots/），不存在则创建 */
-    fun shotDir(): File {
-        val dir = File(appContext.filesDir, "signshots")
-        if (!dir.exists()) dir.mkdirs()
-        return dir
-    }
-
-    /** 保存网页截图为 JPEG（质量 82，长边 ≤ 1080px 压缩），返回相对路径；失败返回 null */
-    fun saveShot(id: Long, bmp: Bitmap): String? {
-        return try {
-            val scale = 1080f / maxOf(bmp.width, bmp.height).coerceAtLeast(1)
-            val out: Bitmap = if (scale < 1f) {
-                Bitmap.createScaledBitmap(bmp, (bmp.width * scale).toInt(), (bmp.height * scale).toInt(), true)
-            } else bmp
-            val f = File(shotDir(), "rec_$id.jpg")
-            FileOutputStream(f).use { fos ->
-                out.compress(Bitmap.CompressFormat.JPEG, 82, fos)
-            }
-            if (out !== bmp) out.recycle()
-            bmp.recycle()
-            "signshots/rec_$id.jpg"
-        } catch (e: Exception) {
-            null
-        }
-    }
-
-    /** 按相对路径取截图文件 */
-    fun shotFile(relativePath: String): File = File(appContext.filesDir, relativePath)
 }

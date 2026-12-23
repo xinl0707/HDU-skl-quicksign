@@ -16,10 +16,10 @@ import javax.crypto.spec.GCMParameterSpec
  * 使用 Android Keystore 生成 AES-256 密钥，AES/GCM 加密后再写入 SharedPreferences，
  * 密钥不出安全芯片，即使设备被 root 也无法直接读出明文密码。
  */
-class CredentialStore(context: Context) {
+class CredentialStore(context: Context, private val accountId: String = "") {
 
     private val prefs: SharedPreferences =
-        context.getSharedPreferences("quicksign_creds", Context.MODE_PRIVATE)
+        context.getSharedPreferences("quicksign_creds" + accountId, Context.MODE_PRIVATE)
 
     private val keyAlias = "quicksign_master_key"
 
@@ -62,27 +62,103 @@ class CredentialStore(context: Context) {
         }
     }
 
-    fun save(username: String, password: String, autoLogin: Boolean) {
-        prefs.edit()
+    fun displayName(): String = prefs.getString("displayName", null)?.let { decrypt(it) }.orEmpty()
+    fun save(username: String, password: String) = save(username, password, null)
+
+    fun save(username: String, password: String, name: String?) {
+        val previous = this.username()
+        val edit = prefs.edit()
+        if (name != null) edit.putString("displayName", encrypt(name.trim()))
+        else if (previous != username) edit.remove("displayName")
+        if (previous != username) {
+            edit.remove("verifiedSession").putLong("sessionEpoch", sessionEpoch() + 1)
+            if (accountId.isEmpty()) {
+                // Even a manual web login without saved credentials may have an existing session.
+                edit.putBoolean("resetSession", true)
+            } else {
+                edit.putString("webProfile", newProfile())
+            }
+        }
+        edit.putLong("credentialRevision", credentialRevision() + 1)
             .putString("username", encrypt(username))
             .putString("password", encrypt(password))
-            .putBoolean("autoLogin", autoLogin)
             .apply()
+    }
+
+    fun credentialRevision() = prefs.getLong("credentialRevision", 0L)
+    fun needsSessionReset() = prefs.getBoolean("resetSession", false)
+    fun setSessionReset(required: Boolean) {
+        val edit = prefs.edit().putBoolean("resetSession", required)
+        if (required) edit.remove("verifiedSession").putLong("sessionEpoch", sessionEpoch() + 1)
+        edit.apply()
+    }
+
+    // Only used for a previously verified student in this account's private preferences.
+    // Version the encrypted payload so an old async write cannot revive a reset profile.
+    internal fun verifiedSession(user: String): String? {
+        if (needsSessionReset() || !user.matches(Regex("[0-9]{8}"))) return null
+        val sealed = prefs.getString("verifiedSession", null) ?: return null
+        val data = decrypt(sealed) ?: return null
+        val prefix = "$accountId|$user|${sessionEpoch()}|"
+        return if (data.startsWith(prefix)) data.substring(prefix.length).takeIf { it.isNotEmpty() } else null
+    }
+
+    internal fun sessionEpoch() = prefs.getLong("sessionEpoch", 0L)
+
+    internal fun rememberSession(user: String, epoch: Long, value: String) {
+        if (value.length !in 1..8192 || !user.matches(Regex("[0-9]{8}")) || needsSessionReset() ||
+            epoch != sessionEpoch() || username() != user || verifiedSession(user) == value) return
+        val sealed = encrypt("$accountId|$user|$epoch|$value")
+        if (epoch == sessionEpoch()) prefs.edit().putString("verifiedSession", sealed).apply()
+    }
+
+    internal fun forgetSession() {
+        prefs.edit().remove("verifiedSession").putLong("sessionEpoch", sessionEpoch() + 1).apply()
     }
 
     fun username(): String? = prefs.getString("username", null)?.let { decrypt(it) }
     fun password(): String? = prefs.getString("password", null)?.let { decrypt(it) }
     fun hasCredentials(): Boolean = !username().isNullOrEmpty() && !password().isNullOrEmpty()
+    fun hideSchedule() = prefs.getBoolean("hideSchedule", false)
+    fun setHideSchedule(value: Boolean) = prefs.edit().putBoolean("hideSchedule", value).apply()
     fun autoLogin(): Boolean = prefs.getBoolean("autoLogin", true)
+    fun setAutoLogin(enabled: Boolean) = prefs.edit().putBoolean("autoLogin", enabled).apply()
+
+    private fun newProfile() = "qs_account_" + java.util.UUID.randomUUID()
+
+    // No student number, password or session token is used as a browser profile name.
+    internal fun browserProfile(): String? {
+        if (accountId.isEmpty()) return null
+        return prefs.getString("webProfile", null) ?: newProfile().also {
+            prefs.edit().putString("webProfile", it).apply()
+        }
+    }
+
+    internal fun forgetBrowserProfile() {
+        check(accountId.isNotEmpty())
+        forgetSession()
+        prefs.edit().putString("webProfile", newProfile()).apply()
+    }
 
     fun clear() {
-        prefs.edit().remove("username").remove("password").apply()
+        forgetSession()
+        prefs.edit().remove("username").remove("password").remove("webProfile").remove("displayName").apply()
     }
 
     // ------------------------------------------------------------------ 语音引擎配置
 
     /** MIMO API Key（加密存储） */
     fun mimoApiKey(): String? = prefs.getString("mimo_key", null)?.let { decrypt(it) }
+
+    internal fun configureMiMo(key: String, listen: Boolean) {
+        require(key.isNotBlank())
+        prefs.edit()
+            .putString("mimo_key", encrypt(key.trim()))
+            .putString("mimo_url", "https://api.xiaomimimo.com/v1")
+            .putString("mimo_asr_model", "mimo-v2.5-asr")
+            .putBoolean("auto_listen", listen)
+            .apply()
+    }
 
     fun setMimoApiKey(key: String) {
         prefs.edit().putString("mimo_key", if (key.isBlank()) null else encrypt(key)).apply()
@@ -142,7 +218,16 @@ class CredentialStore(context: Context) {
     /** 记录同意信息（时间/版本/设备）到本地 */
     fun setDisclaimerAccepted(record: String) {
         prefs.edit().putBoolean("disclaimer_accepted", true)
-            .putString("disclaimer_record", record).apply()
+            .putString("disclaimer_record", record)
+            .putBoolean("auto_listen", prefs.getBoolean("auto_listen", false))
+            .putString("guide_step", GuideStep.START.name).apply()
+    }
+
+    // Existing installs have consent but no pending step.
+    internal fun pendingGuide() = GuideStep.restore(prefs.getString("guide_step", null))
+
+    internal fun setGuide(step: GuideStep?) {
+        prefs.edit().putString("guide_step", step?.name).apply()
     }
 
     /** 读取免责声明同意记录（含时间/版本/设备信息） */

@@ -1,0 +1,12 @@
+<resources>
+    <style name="SheetMotion">
+        <item name="android:windowEnterAnimation">@anim/sheet_in</item>
+        <item name="android:windowExitAnimation">@anim/sheet_out</item>
+    </style>
+    <style name="PageMotion" parent="@android:style/Animation.Activity">
+        <item name="android:activityOpenEnterAnimation">@anim/forward</item>
+        <item name="android:activityOpenExitAnimation">@anim/recede</item>
+        <item name="android:activityCloseEnterAnimation">@anim/restore</item>
+        <item name="android:activityCloseExitAnimation">@anim/back</item>
+    </style>
+</resources>

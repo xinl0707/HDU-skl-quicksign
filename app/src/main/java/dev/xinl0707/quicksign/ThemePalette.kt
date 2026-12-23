@@ -54,7 +54,7 @@ object ThemePalette {
     // ---------------------------------------------------------------- 墨青（默认）：现代工具感，青蓝强调
     private val DEFAULT_LIGHT = Palette(
         bg = 0xFFF2F5F9.toInt(), card = 0xFFFFFFFF.toInt(), text = 0xFF1A1F26.toInt(),
-        sub = 0xFF5D6672.toInt(), accent = 0xFF3B71FE.toInt(), accentSoft = 0xFFEAF0FF.toInt(),
+        sub = 0xFF5D6672.toInt(), accent = 0xFF3062DE.toInt(), accentSoft = 0xFFEAF0FF.toInt(),
         keyBg = 0xFFE8ECF1.toInt(), keyText = 0xFF1A1F26.toInt(), light = 0xFFE7EBF0.toInt(),
         infoBg = 0xFFF0F5FF.toInt(), infoListBg = 0xFFF7F9FF.toInt(),
         danger = 0xFFE53935.toInt(), success = 0xFF2FA45C.toInt(), hairline = 0xFFE2E6EC.toInt(),
@@ -86,7 +86,7 @@ object ThemePalette {
     // ---------------------------------------------------------------- 原木·暖阳：原木棕 + 暖米，桌面质感
     private val WOOD_LIGHT = Palette(
         bg = 0xFFFBF6EE.toInt(), card = 0xFFFFFFFF.toInt(), text = 0xFF33291D.toInt(),
-        sub = 0xFF8A7C68.toInt(), accent = 0xFFA8732F.toInt(), accentSoft = 0xFFF6EDDE.toInt(),
+        sub = 0xFF796B58.toInt(), accent = 0xFF91601F.toInt(), accentSoft = 0xFFF6EDDE.toInt(),
         keyBg = 0xFFF0E8DA.toInt(), keyText = 0xFF33291D.toInt(), light = 0xFFEFE7D8.toInt(),
         infoBg = 0xFFF8F0E2.toInt(), infoListBg = 0xFFFDFAF4.toInt(),
         danger = 0xFFC4522C.toInt(), success = 0xFF3E7D4C.toInt(), hairline = 0xFFE8DFD0.toInt(),
@@ -109,7 +109,7 @@ object ThemePalette {
     )
     private val GRAPHITE_DARK = Palette(
         bg = 0xFF0E0F11.toInt(), card = 0xFF17181B.toInt(), text = 0xFFF2F2F4.toInt(),
-        sub = 0xFF9A9AA0.toInt(), accent = 0xFF50555E.toInt(), accentSoft = 0xFF23262B.toInt(),
+        sub = 0xFF9A9AA0.toInt(), accent = 0xFFBFC6D1.toInt(), accentSoft = 0xFF23262B.toInt(),
         keyBg = 0xFF1F2126.toInt(), keyText = 0xFFF2F2F4.toInt(), light = 0xFF24262B.toInt(),
         infoBg = 0xFF202226.toInt(), infoListBg = 0xFF191A1D.toInt(),
         danger = 0xFFF25A51.toInt(), success = 0xFF3BC072.toInt(), hairline = 0xFF2A2C31.toInt(),
@@ -118,7 +118,7 @@ object ThemePalette {
     // ---------------------------------------------------------------- 极光·青绿：深底 + 荧光青绿
     private val AURORA_LIGHT = Palette(
         bg = 0xFFF0F6F3.toInt(), card = 0xFFFFFFFF.toInt(), text = 0xFF14211C.toInt(),
-        sub = 0xFF52756A.toInt(), accent = 0xFF0FAF7E.toInt(), accentSoft = 0xFFE1F1EA.toInt(),
+        sub = 0xFF52756A.toInt(), accent = 0xFF08795D.toInt(), accentSoft = 0xFFE1F1EA.toInt(),
         keyBg = 0xFFE2ECE7.toInt(), keyText = 0xFF14211C.toInt(), light = 0xFFDEE9E3.toInt(),
         infoBg = 0xFFE9F3EE.toInt(), infoListBg = 0xFFF5FAF7.toInt(),
         danger = 0xFFD6412C.toInt(), success = 0xFF0F8A5F.toInt(), hairline = 0xFFDFE9E4.toInt(),

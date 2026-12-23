@@ -1,17 +1,19 @@
 plugins {
+    id("org.jetbrains.kotlin.plugin.compose")
     id("com.android.application")
 }
 
 android {
+    buildFeatures { compose = true }
     namespace = "dev.xinl0707.quicksign"
     compileSdk = 37
 
     defaultConfig {
-        applicationId = "dev.xinl0707.quicksign"
+        applicationId = "dev.xinl0707.quicksign.multi"
         minSdk = 26
         targetSdk = 37
-        versionCode = 115
-        versionName = "3.2.12"
+        versionCode = 129
+        versionName = "4.0.0"
     }
 
     buildTypes {
@@ -29,5 +31,9 @@ android {
 }
 
 dependencies {
-    // 零第三方依赖：WebView / 语音识别 / Keystore 加密均为系统能力
+    implementation("androidx.webkit:webkit:1.14.0")
+    testImplementation("junit:junit:4.13.2")
+    implementation("androidx.activity:activity-compose:1.12.4")
+    implementation("androidx.compose.foundation:foundation:1.10.3")
+    implementation("top.yukonga.miuix.kmp:miuix:0.8.8")
 }
